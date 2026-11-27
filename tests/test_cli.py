@@ -76,3 +76,55 @@ def test_version_flag_exits_zero() -> None:
     with pytest.raises(SystemExit) as exc_info:
         main(["--version"])
     assert exc_info.value.code == 0
+
+
+OPENSSH_SESSION_LOG = str(Path(__file__).parent / "data" / "openssh_session_auth.log")
+
+
+def test_main_flags_ipv6_attacker_in_sshd_session_log(capsys: pytest.CaptureFixture[str]) -> None:
+    """A current OpenSSH log, written by sshd-session with an IPv6 attacker,
+    yields one critical finding for that address and none for the legitimate
+    key login.
+    """
+    exit_code = main([OPENSSH_SESSION_LOG, "--json", "--min-severity", "critical"])
+    captured = capsys.readouterr()
+    assert exit_code == 1
+
+    payload = json.loads(captured.out)
+    assert payload["events_parsed"] == 8
+    assert payload["lines_unparsed"] == 2
+    assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
+        ("success_after_failures", "2001:db8:4::17"),
+    ]
+    assert payload["findings"][0]["evidence"]["prior_failures"] == 5
+
+
+# The README shows this exact report. Any change to it must be deliberate.
+SAMPLE_TEXT_REPORT = (
+    "authlog-watch  scanned 66 lines, parsed 47 events\n"
+    "\n"
+    "  CRITICAL  198.51.100.23   successful login as deploy after 6 failed attempts\n"
+    "            method=password  succeeded=2026-01-12T03:22:30  prior_failures=6\n"
+    "\n"
+    "  HIGH      203.0.113.44    tried 14 distinct usernames\n"
+    "            tried=admin, administrator, ftpuser, git, guest, jenkins, mysql, oracle, postgres, root, support, test, ubuntu, webmaster\n"
+    "\n"
+    "  MEDIUM    192.0.2.77      11 failed attempts as root\n"
+    "            span=02:00:00\n"
+    "\n"
+    "  MEDIUM    203.0.113.44    25 failed attempts across 14 usernames\n"
+    "            span=00:03:36\n"
+    "\n"
+    "  MEDIUM    203.0.113.44    7 failed attempts within a 60s window\n"
+    "            peak=7 attempts in 60s (7.0/min)\n"
+    "\n"
+    "5 findings  (1 critical, 1 high, 3 medium)\n"
+)
+
+
+def test_sample_text_report_is_unchanged(capsys: pytest.CaptureFixture[str]) -> None:
+    """The bundled sample's text report stays byte for byte as documented."""
+    exit_code = main([SAMPLE_LOG, "--no-color", "--year", "2026"])
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert captured.out == SAMPLE_TEXT_REPORT

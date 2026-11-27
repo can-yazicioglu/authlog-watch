@@ -1,6 +1,8 @@
 """Parser turning raw auth.log lines into :class:`~authlog_watch.models.LogEvent`.
 
-Only lines produced by ``sshd`` are recognised. Everything else, including
+Only lines produced by the OpenSSH server are recognised: ``sshd`` itself,
+and the ``sshd-session`` and ``sshd-auth`` processes that newer OpenSSH
+releases split it into. Everything else, including
 lines from ``sudo``, ``cron`` or ``systemd-logind``, and any line whose shape
 does not match a known OpenSSH message, is ignored. A line is never fatal:
 callers get ``None`` back instead of an exception.
@@ -9,6 +11,8 @@ callers get ``None`` back instead of an exception.
 from __future__ import annotations
 
 import calendar
+import functools
+import ipaddress
 import re
 from datetime import datetime, timedelta
 from typing import Iterable
@@ -40,7 +44,21 @@ _RFC3339_TS_RE = re.compile(
     r"(?P<tz>Z|[+-]\d{2}:\d{2})$"
 )
 
-_IP_PATTERN = r"\d{1,3}(?:\.\d{1,3}){3}"
+# OpenSSH 9.8 split per-connection work into sshd-session, which writes the
+# authentication messages on current releases, and OpenSSH 10.0 split the
+# authentication phase further into sshd-auth.
+_SSHD_PROCESSES = frozenset({"sshd", "sshd-session", "sshd-auth"})
+
+# A candidate IPv4 or IPv6 address, with an optional zone index such as
+# "%eth0" for link-local IPv6. Candidates are validated by _normalise_ip.
+# The bounds fit the longest textual IPv6 address (45 characters) and a Linux
+# interface name (15), so a forged line cannot inject an oversized source.
+_IP_PATTERN = r"[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_.-]{1,15})?"
+
+# A dotted quad that ipaddress would accept unchanged: four octets of 0-255
+# with no leading zeros. Matching it first keeps IPv4 parsing fast.
+_OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
+_CANONICAL_IPV4_RE = re.compile(rf"{_OCTET}(?:\.{_OCTET}){{3}}")
 
 _FAILED_PASSWORD_RE = re.compile(
     r"^Failed password for (?:invalid user )?(?P<user>\S+) from "
@@ -71,6 +89,27 @@ _MESSAGE_PATTERNS: list[tuple[re.Pattern[str], EventType]] = [
 ]
 
 _ROLLOVER_WINDOW = timedelta(hours=24)
+
+
+@functools.lru_cache(maxsize=4096)
+def _normalise_ip(value: str) -> str | None:
+    """Validate a source address and return its canonical text form.
+
+    IPv6 addresses are compressed and lowercased, so different spellings of
+    the same address group as one source. An IPv4-mapped IPv6 address is
+    reported as the IPv4 address it carries. Returns ``None`` for anything
+    that is not a valid address. Results are cached because attack traffic
+    repeats the same few addresses many times.
+    """
+    if _CANONICAL_IPV4_RE.fullmatch(value):
+        return value
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return str(address.ipv4_mapped)
+    return str(address)
 
 
 def _parse_rfc3339(value: str) -> datetime | None:
@@ -150,9 +189,11 @@ def parse_line(
 ) -> LogEvent | None:
     """Parse one raw auth.log line into a :class:`LogEvent`.
 
-    Only lines emitted by ``sshd`` matching a recognised OpenSSH message are
-    turned into events; anything else, including malformed or truncated
-    lines, yields ``None``. ``default_year`` supplies the year for syslog
+    Only lines emitted by the OpenSSH server processes (``sshd``,
+    ``sshd-session`` or ``sshd-auth``) that match a recognised OpenSSH
+    message and carry a valid source address are turned into events.
+    Anything else, including malformed or truncated lines, yields ``None``.
+    ``default_year`` supplies the year for syslog
     timestamps (which omit one) when there is no ``previous`` event to infer
     it from; it defaults to the current calendar year. ``previous`` is the
     timestamp of the last successfully parsed event and is used to resolve
@@ -170,7 +211,7 @@ def parse_line(
     if match is None:
         return None
 
-    if match.group("proc") != "sshd":
+    if match.group("proc") not in _SSHD_PROCESSES:
         return None
 
     message = match.group("message")
@@ -182,6 +223,10 @@ def parse_line(
             event_type = candidate_type
             break
     if event_type is None or event_match is None:
+        return None
+
+    source_ip = _normalise_ip(event_match.group("ip"))
+    if source_ip is None:
         return None
 
     if rfc_match is not None:
@@ -202,7 +247,7 @@ def parse_line(
         timestamp=timestamp,
         event_type=event_type,
         username=event_match.group("user"),
-        source_ip=event_match.group("ip"),
+        source_ip=source_ip,
         port=int(event_match.group("port")),
         raw_line=text,
     )

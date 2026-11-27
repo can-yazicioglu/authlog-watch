@@ -1,0 +1,10 @@
+2026-03-02T21:40:00.104211+00:00 bastion sshd-session[5101]: Accepted publickey for ops from 2001:db8:9::2 port 50110 ssh2: ED25519 SHA256:3333333333333333333333333333333333333333
+2026-03-02T21:40:01.002145+00:00 bastion systemd-logind[612]: New session 12 of user ops.
+2026-03-02T21:41:10.554001+00:00 bastion sshd-session[5120]: Invalid user admin from 2001:db8:4::17 port 40100
+2026-03-02T21:41:11.104512+00:00 bastion sshd-session[5120]: Failed password for invalid user admin from 2001:db8:4::17 port 40100 ssh2
+2026-03-02T21:41:19.300120+00:00 bastion sshd-session[5121]: Failed password for root from 2001:db8:4::17 port 40102 ssh2
+2026-03-02T21:41:27.900877+00:00 bastion sshd-session[5122]: Failed password for root from 2001:db8:4::17 port 40104 ssh2
+2026-03-02T21:41:36.410022+00:00 bastion sshd-session[5123]: Failed password for root from 2001:db8:4::17 port 40106 ssh2
+2026-03-02T21:41:44.701553+00:00 bastion sshd-session[5124]: Accepted password for root from 2001:db8:4::17 port 40108 ssh2
+2026-03-02T21:42:05.812300+00:00 bastion sshd-session[5130]: Failed password for deploy from 198.51.100.8 port 60001 ssh2
+2026-03-02T21:42:20.002002+00:00 bastion sshd[880]: Server listening on :: port 22.

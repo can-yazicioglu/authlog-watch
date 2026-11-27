@@ -215,3 +215,100 @@ def test_parse_lines_counts_and_rollover_fixture() -> None:
     december_test_events = [event for event in events if event.username == "test"]
     assert any(event.timestamp.year == 2025 and event.timestamp.month == 12 for event in december_test_events)
     assert any(event.timestamp.year == 2026 and event.timestamp.month == 1 for event in december_test_events)
+
+
+def test_sshd_session_process_is_read() -> None:
+    """OpenSSH 9.8 and later log authentication from sshd-session, and
+    OpenSSH 10 adds sshd-auth. Both must be read like plain sshd lines.
+    """
+    for process in ("sshd-session", "sshd-auth"):
+        line = (
+            f"Jan 12 03:14:02 host {process}[2211]: Failed password for root "
+            "from 203.0.113.44 port 51234 ssh2"
+        )
+        event = parse_line(line, default_year=2026)
+        assert event is not None, process
+        assert event.event_type is EventType.FAILED_PASSWORD
+        assert event.source_ip == "203.0.113.44"
+
+
+def test_similar_process_names_are_still_ignored() -> None:
+    """Only the OpenSSH server processes count, not lookalike names."""
+    for process in ("sshd-keygen", "sshd_session", "ssh", "xsshd"):
+        line = (
+            f"Jan 12 03:14:02 host {process}[2211]: Failed password for root "
+            "from 203.0.113.44 port 51234 ssh2"
+        )
+        assert parse_line(line, default_year=2026) is None, process
+
+
+def test_ipv6_source_addresses_are_parsed_and_normalised() -> None:
+    """IPv6 sources parse for every message type and are stored in the
+    compressed lowercase form, so one address always groups as one source.
+    """
+    lines = {
+        "Failed password for invalid user admin from 2001:DB8:0:0::44 port 51234 ssh2": (
+            EventType.FAILED_PASSWORD
+        ),
+        "Accepted password for can from 2001:db8::44 port 44122 ssh2": EventType.ACCEPTED_PASSWORD,
+        "Accepted publickey for can from 2001:db8::44 port 44130 ssh2: ED25519 SHA256:abc": (
+            EventType.ACCEPTED_PUBLICKEY
+        ),
+        "Invalid user oracle from 2001:db8::44 port 51260": EventType.INVALID_USER,
+        "Connection closed by authenticating user root 2001:db8::44 port 51262 [preauth]": (
+            EventType.CONNECTION_CLOSED_PREAUTH
+        ),
+    }
+    for message, event_type in lines.items():
+        event = parse_line(f"Jan 12 03:14:02 host sshd[2211]: {message}", default_year=2026)
+        assert event is not None, message
+        assert event.event_type is event_type
+        assert event.source_ip == "2001:db8::44"
+
+
+def test_ipv6_zone_and_ipv4_mapped_sources() -> None:
+    """A link-local zone index is kept, and an IPv4-mapped IPv6 address is
+    reported as the IPv4 address it carries.
+    """
+    template = "Jan 12 03:14:02 host sshd[2211]: Failed password for root from {} port 51234 ssh2"
+    link_local = parse_line(template.format("fe80::1%eth0"), default_year=2026)
+    assert link_local is not None
+    assert link_local.source_ip == "fe80::1%eth0"
+
+    mapped = parse_line(template.format("::ffff:203.0.113.44"), default_year=2026)
+    assert mapped is not None
+    assert mapped.source_ip == "203.0.113.44"
+
+
+def test_invalid_source_addresses_are_rejected() -> None:
+    """Tokens that only look like addresses never become a source IP."""
+    template = "Jan 12 03:14:02 host sshd[2211]: Failed password for root from {} port 51234 ssh2"
+    oversized_zone = "fe80::1%" + "x" * 16
+    oversized_address = "2001:" + "0:" * 30 + "1"
+    for value in (
+        "999.1.1.1",
+        "203.0.113",
+        "010.1.1.1",
+        "2001:db8:::1",
+        "1.2.3.4%eth0",
+        "::::",
+        "abc",
+        "fe80::1%\u0441\u0435\u0442\u044c",
+        oversized_zone,
+        oversized_address,
+    ):
+        assert parse_line(template.format(value), default_year=2026) is None, value
+
+
+def test_parse_lines_reads_openssh_session_fixture() -> None:
+    """A log from a current OpenSSH release, mixing sshd-session lines and
+    IPv6 sources, parses every authentication line.
+    """
+    with open(DATA_DIR / "openssh_session_auth.log", encoding="utf-8") as handle:
+        raw_lines = handle.readlines()
+
+    events, lines_read, lines_unparsed = parse_lines(raw_lines, default_year=2026)
+
+    assert lines_read == len(raw_lines)
+    assert lines_unparsed == 2
+    assert {event.source_ip for event in events} == {"2001:db8:4::17", "198.51.100.8", "2001:db8:9::2"}
