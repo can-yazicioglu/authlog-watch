@@ -70,13 +70,17 @@ def render_text(result: ScanResult, use_color: bool) -> str:
         "",
     ]
 
+    # IPv4 addresses fit the fixed column. A longer IPv6 address widens it for
+    # every row, so the summaries stay aligned.
+    ip_width = max([_IP_COLUMN_WIDTH, *(len(finding.source_ip) for finding in result.findings)])
+
     for finding in result.findings:
         label = finding.severity.name
         padded_label = label.ljust(_SEVERITY_LABEL_WIDTH)
         if use_color:
             color = _COLOR_BY_SEVERITY.get(finding.severity, "")
             padded_label = f"{color}{padded_label}{_RESET}" if color else padded_label
-        ip_column = finding.source_ip.ljust(_IP_COLUMN_WIDTH)
+        ip_column = finding.source_ip.ljust(ip_width)
         lines.append(f"  {padded_label}  {ip_column} {finding.summary}")
         detail = _evidence_line(finding)
         if detail:
