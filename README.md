@@ -113,7 +113,11 @@ Exit code 1 for a real finding makes the tool usable directly from cron, a nonze
 
 ## Log formats supported
 
-Only lines emitted by `sshd` are read, everything else (`sudo`, `cron`, `systemd-logind`, and so on) is skipped. Two timestamp styles are recognised in the same file:
+Only lines emitted by the OpenSSH server are read, everything else (`sudo`, `cron`, `systemd-logind`, and so on) is skipped. The server can log as `sshd` or as `sshd-session` and `sshd-auth`, the processes that OpenSSH 9.8 and 10.0 split it into. On OpenSSH 9.8 and later, authentication messages come from `sshd-session`.
+
+Source addresses can be IPv4 or IPv6. Each one is validated and reported in canonical form, so IPv6 addresses are compressed and lowercased and different spellings of the same address group as one source. An IPv4-mapped address such as `::ffff:203.0.113.5` is reported as `203.0.113.5`. A line whose address is not valid counts as unparsed.
+
+Two timestamp styles are recognised in the same file:
 
 - Traditional syslog with no year, for example `Jan 12 03:14:02`, using `--year` (or the current year) to fill in the missing part, with a rollover correction for logs that cross into a new year.
 - RFC 3339 as written by modern rsyslog and systemd, for example `2026-01-12T03:14:02.123456+00:00`.
@@ -140,6 +144,7 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 
 - Only OpenSSH password and public key events are understood, other authentication methods and other daemons are out of scope.
 - Each source IP is judged on its own, there is no correlation across many IPs cooperating in the same attack.
+- IPv6 sources are judged per address, not per /64 or other prefix, so an attacker who rotates through addresses in one network can stay below the per-IP thresholds.
 - The tool has no state between runs, so scanning the same log twice reports the same findings twice, nothing is remembered.
 - This is a detection aid, not an intrusion prevention system, it does not block, throttle, or otherwise act on anything it finds.
 - Timestamps are compared as naive local times. RFC 3339 offsets are validated and then discarded, since detection only needs relative ordering within a single host's log. A log containing entries from multiple timezones would be ordered incorrectly.
