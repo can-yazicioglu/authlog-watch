@@ -115,6 +115,10 @@ Exit code 1 for a real finding makes the tool usable directly from cron, a nonze
 
 Only lines emitted by the OpenSSH server are read, everything else (`sudo`, `cron`, `systemd-logind`, and so on) is skipped. The server can log as `sshd` or as `sshd-session` and `sshd-auth`, the processes that OpenSSH 9.8 and 10.0 split it into. On OpenSSH 9.8 and later, authentication messages come from `sshd-session`.
 
+Logins are recognised for every OpenSSH authentication method: password, public key, keyboard-interactive, host-based, GSSAPI, and `none`, which OpenSSH logs for an account with an empty password when `PermitEmptyPasswords` and `PasswordAuthentication` are both on. Keyboard-interactive is how a password typed into a PAM prompt is logged, as `keyboard-interactive/pam`. When a server allows it, the OpenSSH client uses it before plain password authentication. A `success_after_failures` finding names the method exactly as it was logged.
+
+Failed attempts are counted from `Failed password` and `Failed keyboard-interactive` lines, `Invalid user` lines, and connections closed by a user who was still authenticating. Failed public key lines are not counted, because a client offers its keys one at a time, and at `LogLevel VERBOSE` an ordinary login with several keys loaded logs a failure for each key that does not fit. A failed `none` attempt is not counted either. sshd logs it after trying an empty password for the `none` request that clients such as OpenSSH send before any other method, so it is not a guess.
+
 Source addresses can be IPv4 or IPv6. Each one is validated and reported in canonical form, so IPv6 addresses are compressed and lowercased and different spellings of the same address group as one source. An IPv4-mapped address such as `::ffff:203.0.113.5` is reported as `203.0.113.5`. A line whose address is not valid counts as unparsed.
 
 Two timestamp styles are recognised in the same file:
@@ -142,7 +146,10 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 
 ## Limitations
 
-- Only OpenSSH password and public key events are understood, other authentication methods and other daemons are out of scope.
+- Only OpenSSH is understood, other daemons are out of scope. Lines that PAM modules write, such as `pam_unix(sshd:auth): authentication failure`, are not read, and neither is the `error: PAM: Authentication failure` line that sshd writes for a failed keyboard-interactive password.
+- At the default `LogLevel INFO`, OpenSSH logs a failed keyboard-interactive attempt for an existing account only from the fourth failure in the same connection, with the default `MaxAuthTries 6`. Earlier attempts leave only that `error: PAM` line and the PAM module lines, so the failure count for such an account can be lower than the number of guesses. `LogLevel VERBOSE` logs every failed attempt.
+- Counts are of log lines, not of guesses. One guess at a username that does not exist logs both `Invalid user` and a failed attempt for that user, and a connection that closes after a failed password adds a closed connection line, so counts can also be higher than the number of guesses.
+- A login ends the run of failures that `success_after_failures` counts for its source address, whichever account logs in. Where several people share one address, such as behind NAT, a login by one of them between guesses restarts the count, so a later login by the attacker can go unreported.
 - Each source IP is judged on its own, there is no correlation across many IPs cooperating in the same attack.
 - IPv6 sources are judged per address, not per /64 or other prefix, so an attacker who rotates through addresses in one network can stay below the per-IP thresholds.
 - The tool has no state between runs, so scanning the same log twice reports the same findings twice, nothing is remembered.
