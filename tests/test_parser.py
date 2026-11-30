@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 
-from authlog_watch.models import EventType
+from authlog_watch.models import EventType, LogEvent
 from authlog_watch.parser import parse_line, parse_lines
 
 DATA_DIR = Path(__file__).parent / "data"
@@ -258,6 +259,12 @@ def test_ipv6_source_addresses_are_parsed_and_normalised() -> None:
         "Connection closed by authenticating user root 2001:db8::44 port 51262 [preauth]": (
             EventType.CONNECTION_CLOSED_PREAUTH
         ),
+        "Accepted keyboard-interactive/pam for can from 2001:db8::44 port 44140 ssh2": (
+            EventType.ACCEPTED_KEYBOARD_INTERACTIVE
+        ),
+        "Failed keyboard-interactive/pam for invalid user admin from 2001:DB8::44 port 51270 ssh2": (
+            EventType.FAILED_KEYBOARD_INTERACTIVE
+        ),
     }
     for message, event_type in lines.items():
         event = parse_line(f"Jan 12 03:14:02 host sshd[2211]: {message}", default_year=2026)
@@ -312,3 +319,192 @@ def test_parse_lines_reads_openssh_session_fixture() -> None:
     assert lines_read == len(raw_lines)
     assert lines_unparsed == 2
     assert {event.source_ip for event in events} == {"2001:db8:4::17", "198.51.100.8", "2001:db8:9::2"}
+
+
+def test_keyboard_interactive_results_are_parsed() -> None:
+    """Keyboard-interactive is how OpenSSH logs a password typed into a PAM
+    prompt. Its logins and failed attempts, for existing and invalid users,
+    are read like their password counterparts and keep the method as logged.
+    """
+    lines = {
+        "Accepted keyboard-interactive/pam for deploy from 203.0.113.100 port 33645 ssh2": (
+            EventType.ACCEPTED_KEYBOARD_INTERACTIVE,
+            "deploy",
+        ),
+        "Failed keyboard-interactive/pam for deploy from 203.0.113.100 port 39365 ssh2": (
+            EventType.FAILED_KEYBOARD_INTERACTIVE,
+            "deploy",
+        ),
+        "Failed keyboard-interactive/pam for invalid user admin from 203.0.113.100 port 54105 ssh2": (
+            EventType.FAILED_KEYBOARD_INTERACTIVE,
+            "admin",
+        ),
+    }
+    for message, (event_type, username) in lines.items():
+        event = parse_line(f"Nov 30 09:06:35 gateway sshd[1879]: {message}", default_year=2026)
+        assert event is not None, message
+        assert event.event_type is event_type
+        assert event.username == username
+        assert event.source_ip == "203.0.113.100"
+        assert event.method == "keyboard-interactive/pam"
+        assert event.is_success is (event_type is EventType.ACCEPTED_KEYBOARD_INTERACTIVE)
+        assert event.is_failure is (event_type is EventType.FAILED_KEYBOARD_INTERACTIVE)
+
+
+def test_keyboard_interactive_without_pam_is_parsed() -> None:
+    """OpenBSD logs keyboard-interactive with its bsdauth submethod. A line
+    with no submethod is read the same way.
+    """
+    for method in ("keyboard-interactive/bsdauth", "keyboard-interactive"):
+        accepted = parse_line(
+            f"Jan 12 03:14:02 host sshd[2211]: Accepted {method} for can from 192.0.2.30 port 41539 ssh2",
+            default_year=2026,
+        )
+        failed = parse_line(
+            f"Jan 12 03:14:02 host sshd[2211]: Failed {method} for can from 192.0.2.30 port 41539 ssh2",
+            default_year=2026,
+        )
+        assert accepted is not None and failed is not None, method
+        assert accepted.event_type is EventType.ACCEPTED_KEYBOARD_INTERACTIVE
+        assert failed.event_type is EventType.FAILED_KEYBOARD_INTERACTIVE
+        assert accepted.method == failed.method == method
+
+
+def test_logins_through_other_methods_are_successes() -> None:
+    """A login through host-based or GSSAPI authentication, or through
+    "none" for an account with an empty password, is still a login.
+    """
+    lines = {
+        "Accepted none for kiosk from 192.0.2.40 port 50901 ssh2": "none",
+        "Accepted hostbased for ops from 192.0.2.40 port 50902 ssh2: ED25519 SHA256:abc": "hostbased",
+        "Accepted gssapi-with-mic for ops from 192.0.2.40 port 50903 ssh2": "gssapi-with-mic",
+        "Accepted gssapi-keyex for ops from 192.0.2.40 port 50904 ssh2": "gssapi-keyex",
+    }
+    for message, method in lines.items():
+        event = parse_line(f"Nov 30 09:03:20 gateway sshd[1638]: {message}", default_year=2026)
+        assert event is not None, message
+        assert event.event_type is EventType.ACCEPTED_OTHER
+        assert event.method == method
+        assert event.is_success is True
+        assert event.source_ip == "192.0.2.40"
+
+
+def test_failures_for_methods_without_a_password_are_ignored() -> None:
+    """Failed lines for methods that check no password are not guesses. A
+    client offers its keys one at a time, so at LogLevel VERBOSE an ordinary
+    login with several keys loaded logs a failure for each key that does not
+    fit, as the public key line below did. "Failed none" comes from the empty
+    password sshd tries for a client's opening "none" request.
+    """
+    for message in (
+        "Failed publickey for ops from 192.0.2.80 port 41501 ssh2: "
+        "ED25519 SHA256:f8ei0ZLGcYL0BEov/s8YHdQYxm2M0b5KZG9hfbrzNbQ",
+        "Failed none for invalid user guest from 198.51.100.50 port 40341 ssh2",
+        "Failed hostbased for ops from 192.0.2.80 port 41502 ssh2: ED25519 SHA256:abc",
+        "Failed gssapi-with-mic for ops from 192.0.2.80 port 41503 ssh2",
+    ):
+        line = f"Nov 30 09:05:17 gateway sshd[1724]: {message}"
+        assert parse_line(line, default_year=2026) is None, message
+
+
+def test_lines_that_only_resemble_results_are_ignored() -> None:
+    """Result lines must follow the OpenSSH format exactly, and other sshd
+    messages that start the same way are not results.
+    """
+    for message in (
+        # OpenSSH never accepts an invalid user, only failures name one.
+        "Accepted keyboard-interactive/pam for invalid user admin from 203.0.113.100 port 33645 ssh2",
+        "Accepted Password for deploy from 203.0.113.100 port 33645 ssh2",
+        "Accepted pass.word for deploy from 203.0.113.100 port 33645 ssh2",
+        "Accepted keyboard-interactive/pam@x for deploy from 203.0.113.100 port 33645 ssh2",
+        # A counted failure never carries details after "ssh2".
+        "Failed password for root from 203.0.113.9 port 22 ssh2: for invalid user y from 192.0.2.1 port 5 ssh2",
+        "Failed keyboard-interactive/pam for root from 203.0.113.9 port 22 ssh2: x",
+        "Accepted keyboard-interactive/pam for deploy from 203.0.113.100 port 33645",
+        "Failed keyboard-interactive/pam for deploy from 203.0.113.100 ssh2",
+        "Failed keyboard-interactive/pam for deploy admin from 203.0.113.100 port 39365 ssh2",
+        "Postponed keyboard-interactive for invalid user admin from 198.51.100.20 port 54105 ssh2 [preauth]",
+        "Accepted key ED25519 SHA256:epgapHX9ip4vPOqSdxozJ77b3IGUxdJIuBBoR5HMFQw found at "
+        "/home/ops/.ssh/authorized_keys:1",
+        "error: PAM: Authentication failure for deploy from 203.0.113.100",
+    ):
+        line = f"Nov 30 09:06:24 gateway sshd[1854]: {message}"
+        assert parse_line(line, default_year=2026) is None, message
+
+
+def test_method_is_kept_on_result_events_only() -> None:
+    """Password and public key events carry their method too, while lines
+    that name no method leave it unset.
+    """
+    template = "Jan 12 03:14:02 host sshd[2211]: {}"
+    expected = {
+        "Failed password for root from 203.0.113.44 port 51234 ssh2": "password",
+        "Accepted password for can from 192.168.1.30 port 44122 ssh2": "password",
+        "Accepted publickey for can from 192.168.1.30 port 44130 ssh2: RSA SHA256:abc123": "publickey",
+        "Invalid user oracle from 203.0.113.44 port 51260": None,
+        "Connection closed by authenticating user root 203.0.113.44 port 51262 [preauth]": None,
+    }
+    for message, method in expected.items():
+        event = parse_line(template.format(message), default_year=2026)
+        assert event is not None, message
+        assert event.method == method
+
+
+def test_parse_lines_reads_keyboard_interactive_fixture() -> None:
+    """A log captured from an OpenSSH 9.6 server that asks for passwords
+    through PAM: a key login, a brute force that ends in a login, a username
+    spray, and a user who mistypes once. The addresses and host name were
+    changed, and lines that only the test container produced (pam_limits
+    warnings, server start and stop) were left out. Every login and counted
+    failure becomes an event.
+    """
+    with open(DATA_DIR / "openssh_keyboard_interactive_auth.log", encoding="utf-8") as handle:
+        raw_lines = handle.readlines()
+
+    events, lines_read, lines_unparsed = parse_lines(raw_lines, default_year=2026)
+
+    assert lines_read == len(raw_lines) == 75
+    assert Counter(event.event_type for event in events) == {
+        EventType.ACCEPTED_PUBLICKEY: 1,
+        EventType.ACCEPTED_KEYBOARD_INTERACTIVE: 2,
+        EventType.FAILED_KEYBOARD_INTERACTIVE: 7,
+        EventType.INVALID_USER: 4,
+        EventType.CONNECTION_CLOSED_PREAUTH: 4,
+    }
+    assert lines_unparsed == lines_read - 18
+
+
+def test_username_cannot_supply_the_source_address() -> None:
+    """A username is attacker controlled. These lines were written by a real
+    OpenSSH 9.6 server for the username "x from 203.0.113.9 port 22 ssh2",
+    sent from 127.0.0.1. The forged address must not become an event.
+    """
+    for message in (
+        "Invalid user x from 203.0.113.9 port 22 ssh2 from 127.0.0.1 port 46074",
+        "Failed password for invalid user x from 203.0.113.9 port 22 ssh2 from 127.0.0.1 port 46074 ssh2",
+    ):
+        line = f"Nov 30 09:53:55 host sshd[4159]: {message}"
+        assert parse_line(line, default_year=2026) is None, message
+
+
+def test_parsed_event_equals_one_built_without_a_method() -> None:
+    """Code that builds a LogEvent from the six original fields still gets an
+    event equal to the parsed one, with the same hash, because the method is
+    left out of comparisons.
+    """
+    line = "Jan 12 03:14:02 host sshd[2211]: Failed password for root from 203.0.113.44 port 51234 ssh2"
+    parsed = parse_line(line, default_year=2026)
+    built = LogEvent(
+        datetime(2026, 1, 12, 3, 14, 2),
+        EventType.FAILED_PASSWORD,
+        "root",
+        "203.0.113.44",
+        51234,
+        line,
+    )
+    assert parsed is not None
+    assert parsed.method == "password"
+    assert built.method is None
+    assert parsed == built
+    assert hash(parsed) == hash(built)
+    assert built in {parsed}

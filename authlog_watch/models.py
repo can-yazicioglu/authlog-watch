@@ -24,18 +24,29 @@ class Severity(enum.IntEnum):
 
 
 class EventType(enum.Enum):
-    """Kinds of sshd authentication events this tool recognises."""
+    """Kinds of sshd authentication events this tool recognises.
+
+    ``FAILED_KEYBOARD_INTERACTIVE`` and ``ACCEPTED_KEYBOARD_INTERACTIVE`` cover
+    keyboard-interactive authentication, which is how OpenSSH logs a password
+    typed into a PAM prompt. ``ACCEPTED_OTHER`` is a login through any other
+    method, such as host-based, GSSAPI, or ``none`` for an account with an
+    empty password. :attr:`LogEvent.method` names the method in each case.
+    """
 
     FAILED_PASSWORD = "failed_password"
     ACCEPTED_PASSWORD = "accepted_password"
     ACCEPTED_PUBLICKEY = "accepted_publickey"
     INVALID_USER = "invalid_user"
     CONNECTION_CLOSED_PREAUTH = "connection_closed_preauth"
+    FAILED_KEYBOARD_INTERACTIVE = "failed_keyboard_interactive"
+    ACCEPTED_KEYBOARD_INTERACTIVE = "accepted_keyboard_interactive"
+    ACCEPTED_OTHER = "accepted_other"
 
 
 _FAILURE_TYPES = frozenset(
     {
         EventType.FAILED_PASSWORD,
+        EventType.FAILED_KEYBOARD_INTERACTIVE,
         EventType.INVALID_USER,
         EventType.CONNECTION_CLOSED_PREAUTH,
     }
@@ -45,13 +56,22 @@ _SUCCESS_TYPES = frozenset(
     {
         EventType.ACCEPTED_PASSWORD,
         EventType.ACCEPTED_PUBLICKEY,
+        EventType.ACCEPTED_KEYBOARD_INTERACTIVE,
+        EventType.ACCEPTED_OTHER,
     }
 )
 
 
 @dataclass(frozen=True)
 class LogEvent:
-    """A single parsed sshd authentication event from an auth log line."""
+    """A single parsed sshd authentication event from an auth log line.
+
+    ``method`` is the authentication method as OpenSSH logged it, for example
+    ``password`` or ``keyboard-interactive/pam``. It is ``None`` for events
+    whose line names no method, such as ``Invalid user`` lines. It is left out
+    of equality and hashing, since ``raw_line`` already holds it, so an event
+    built from the other fields still compares equal to the parsed one.
+    """
 
     timestamp: datetime
     event_type: EventType
@@ -59,6 +79,7 @@ class LogEvent:
     source_ip: str
     port: int | None
     raw_line: str
+    method: str | None = field(default=None, compare=False)
 
     @property
     def is_failure(self) -> bool:

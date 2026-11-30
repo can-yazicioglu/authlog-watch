@@ -163,9 +163,12 @@ def detect_username_spray(events: list[LogEvent], config: DetectorConfig) -> lis
     return findings
 
 
+# The method to report for a success that does not name its own, such as an
+# event built by hand rather than parsed from a log line.
 _METHOD_BY_EVENT_TYPE = {
     EventType.ACCEPTED_PASSWORD: "password",
     EventType.ACCEPTED_PUBLICKEY: "publickey",
+    EventType.ACCEPTED_KEYBOARD_INTERACTIVE: "keyboard-interactive",
 }
 
 
@@ -204,7 +207,8 @@ def detect_success_after_failures(
                             "account": event.username,
                             "prior_failures": failures_so_far,
                             "succeeded_at": event.timestamp.isoformat(),
-                            "method": _METHOD_BY_EVENT_TYPE.get(event.event_type, "unknown"),
+                            "method": event.method
+                            or _METHOD_BY_EVENT_TYPE.get(event.event_type, "unknown"),
                         },
                         first_seen=ip_events[0].timestamp,
                         last_seen=event.timestamp,

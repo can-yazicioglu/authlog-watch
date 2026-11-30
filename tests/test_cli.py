@@ -128,3 +128,45 @@ def test_sample_text_report_is_unchanged(capsys: pytest.CaptureFixture[str]) -> 
     captured = capsys.readouterr()
     assert exit_code == 1
     assert captured.out == SAMPLE_TEXT_REPORT
+
+
+KEYBOARD_INTERACTIVE_LOG = str(Path(__file__).parent / "data" / "openssh_keyboard_interactive_auth.log")
+
+
+def test_main_flags_keyboard_interactive_login_after_guessing(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """On a server that takes passwords through PAM, the login that follows
+    a run of failed guesses is critical and names its method, while the key
+    login and the user who mistyped once are not reported.
+    """
+    exit_code = main([KEYBOARD_INTERACTIVE_LOG, "--json", "--year", "2026"])
+    captured = capsys.readouterr()
+    assert exit_code == 1
+
+    payload = json.loads(captured.out)
+    assert payload["events_parsed"] == 18
+    assert payload["lines_unparsed"] == 57
+    assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
+        ("success_after_failures", "203.0.113.100"),
+        ("username_spray", "198.51.100.20"),
+        ("burst", "198.51.100.20"),
+        ("burst", "203.0.113.100"),
+    ]
+    assert payload["findings"][0]["evidence"] == {
+        "account": "deploy",
+        "prior_failures": 5,
+        "succeeded_at": "2026-11-30T09:06:35",
+        "method": "keyboard-interactive/pam",
+    }
+
+
+def test_text_report_names_keyboard_interactive_method(capsys: pytest.CaptureFixture[str]) -> None:
+    """The text report shows the method exactly as OpenSSH logged it."""
+    exit_code = main(
+        [KEYBOARD_INTERACTIVE_LOG, "--no-color", "--year", "2026", "--min-severity", "critical"]
+    )
+    captured = capsys.readouterr()
+    assert exit_code == 1
+    assert "  CRITICAL  203.0.113.100   successful login as deploy after 5 failed attempts\n" in captured.out
+    assert "            method=keyboard-interactive/pam  succeeded=2026-11-30T09:06:35  prior_failures=5\n" in captured.out

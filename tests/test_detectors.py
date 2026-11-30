@@ -27,6 +27,7 @@ def make_event(
     username: str = "root",
     source_ip: str = "203.0.113.44",
     port: int = 51234,
+    method: str | None = None,
 ) -> LogEvent:
     """Build a LogEvent offset by some number of seconds from BASE_TIME."""
     return LogEvent(
@@ -36,6 +37,7 @@ def make_event(
         source_ip=source_ip,
         port=port,
         raw_line="<test>",
+        method=method,
     )
 
 
@@ -219,6 +221,83 @@ def test_success_after_failures_publickey_method() -> None:
     findings = detect_success_after_failures(events, config)
     assert len(findings) == 1
     assert findings[0].evidence["method"] == "publickey"
+
+
+def test_keyboard_interactive_brute_force_login_fires() -> None:
+    """Failed keyboard-interactive attempts count as failures, and a
+    keyboard-interactive login after them fires with the method as logged.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    events = [
+        make_event(
+            i * 10,
+            EventType.FAILED_KEYBOARD_INTERACTIVE,
+            username="deploy",
+            method="keyboard-interactive/pam",
+        )
+        for i in range(3)
+    ]
+    events.append(
+        make_event(
+            40,
+            EventType.ACCEPTED_KEYBOARD_INTERACTIVE,
+            username="deploy",
+            method="keyboard-interactive/pam",
+        )
+    )
+    findings = detect_success_after_failures(events, config)
+    assert len(findings) == 1
+    assert findings[0].severity is Severity.CRITICAL
+    assert findings[0].evidence["prior_failures"] == 3
+    assert findings[0].evidence["method"] == "keyboard-interactive/pam"
+
+
+def test_keyboard_interactive_failures_feed_the_volume_rules() -> None:
+    """Failed keyboard-interactive attempts count towards high volume, burst
+    and username spray just like failed passwords.
+    """
+    config = DetectorConfig(volume_threshold=10, window_threshold=5, spray_threshold=5)
+    events = [
+        make_event(i * 5, EventType.FAILED_KEYBOARD_INTERACTIVE, username=f"user{i}")
+        for i in range(10)
+    ]
+    assert len(detect_high_volume(events, config)) == 1
+    assert len(detect_burst(events, config)) == 1
+    assert len(detect_username_spray(events, config)) == 1
+
+
+def test_login_through_another_method_fires_and_names_it() -> None:
+    """A login through any method counts as a success. The evidence names
+    the method the event carries, or the method its type implies.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    cases = [
+        (EventType.ACCEPTED_OTHER, "none", "none"),
+        (EventType.ACCEPTED_OTHER, None, "unknown"),
+        (EventType.ACCEPTED_KEYBOARD_INTERACTIVE, None, "keyboard-interactive"),
+    ]
+    for event_type, method, reported in cases:
+        events = [failure(i * 10, username="kiosk") for i in range(3)]
+        events.append(make_event(40, event_type, username="kiosk", method=method))
+        findings = detect_success_after_failures(events, config)
+        assert len(findings) == 1, event_type
+        assert findings[0].evidence["method"] == reported
+
+
+def test_keyboard_interactive_login_resets_the_failure_run() -> None:
+    """A keyboard-interactive login ends a run of failures, so two short
+    runs on either side of it do not add up to a finding.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    events = [
+        failure(0, username="can", source_ip="192.168.1.30"),
+        failure(10, username="can", source_ip="192.168.1.30"),
+        make_event(20, EventType.ACCEPTED_KEYBOARD_INTERACTIVE, username="can", source_ip="192.168.1.30"),
+        failure(30, username="can", source_ip="192.168.1.30"),
+        failure(40, username="can", source_ip="192.168.1.30"),
+        success(50, username="can", source_ip="192.168.1.30"),
+    ]
+    assert detect_success_after_failures(events, config) == []
 
 
 def test_success_after_failures_empty_events() -> None:

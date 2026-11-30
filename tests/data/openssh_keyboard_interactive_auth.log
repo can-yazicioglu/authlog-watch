@@ -1,0 +1,75 @@
+Nov 30 09:06:13 gateway sshd[1839]: Accepted publickey for ops from 192.0.2.10 port 57457 ssh2: ED25519 SHA256:epgapHX9ip4vPOqSdxozJ77b3IGUxdJIuBBoR5HMFQw
+Nov 30 09:06:13 gateway sshd[1839]: pam_unix(sshd:session): session opened for user ops(uid=30034) by ops(uid=0)
+Nov 30 09:06:13 gateway sshd[1850]: Received disconnect from 192.0.2.10 port 57457:11: disconnected by user
+Nov 30 09:06:13 gateway sshd[1850]: Disconnected from user ops 192.0.2.10 port 57457
+Nov 30 09:06:13 gateway sshd[1839]: pam_unix(sshd:session): session closed for user ops
+Nov 30 09:06:14 gateway sshd[1857]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:16 gateway sshd[1854]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:18 gateway sshd[1858]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:20 gateway sshd[1854]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:21 gateway sshd[1859]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:22 gateway sshd[1854]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:23 gateway sshd[1854]: Postponed keyboard-interactive for deploy from 203.0.113.100 port 39365 ssh2 [preauth]
+Nov 30 09:06:23 gateway sshd[1860]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:24 gateway sshd[1854]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:24 gateway sshd[1854]: Failed keyboard-interactive/pam for deploy from 203.0.113.100 port 39365 ssh2
+Nov 30 09:06:25 gateway sshd[1854]: Postponed keyboard-interactive for deploy from 203.0.113.100 port 39365 ssh2 [preauth]
+Nov 30 09:06:25 gateway sshd[1861]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:27 gateway sshd[1854]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:27 gateway sshd[1854]: Failed keyboard-interactive/pam for deploy from 203.0.113.100 port 39365 ssh2
+Nov 30 09:06:27 gateway sshd[1854]: Postponed keyboard-interactive for deploy from 203.0.113.100 port 39365 ssh2 [preauth]
+Nov 30 09:06:27 gateway sshd[1863]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:29 gateway sshd[1854]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:29 gateway sshd[1854]: Failed keyboard-interactive/pam for deploy from 203.0.113.100 port 39365 ssh2
+Nov 30 09:06:30 gateway sshd[1854]: error: maximum authentication attempts exceeded for deploy from 203.0.113.100 port 39365 ssh2 [preauth]
+Nov 30 09:06:30 gateway sshd[1854]: Disconnecting authenticating user deploy 203.0.113.100 port 39365: Too many authentication failures [preauth]
+Nov 30 09:06:30 gateway sshd[1871]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:32 gateway sshd[1869]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:32 gateway sshd[1869]: Connection closed by authenticating user deploy 203.0.113.100 port 49975 [preauth]
+Nov 30 09:06:32 gateway sshd[1876]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=203.0.113.100  user=deploy
+Nov 30 09:06:34 gateway sshd[1874]: error: PAM: Authentication failure for deploy from 203.0.113.100
+Nov 30 09:06:35 gateway sshd[1874]: Connection closed by authenticating user deploy 203.0.113.100 port 33247 [preauth]
+Nov 30 09:06:35 gateway sshd[1879]: Accepted keyboard-interactive/pam for deploy from 203.0.113.100 port 33645 ssh2
+Nov 30 09:06:35 gateway sshd[1879]: pam_unix(sshd:session): session opened for user deploy(uid=30033) by deploy(uid=0)
+Nov 30 09:06:35 gateway sshd[1891]: Received disconnect from 203.0.113.100 port 33645:11: disconnected by user
+Nov 30 09:06:35 gateway sshd[1891]: Disconnected from user deploy 203.0.113.100 port 33645
+Nov 30 09:06:35 gateway sshd[1879]: pam_unix(sshd:session): session closed for user deploy
+Nov 30 09:06:35 gateway sshd[1895]: Invalid user admin from 198.51.100.20 port 54105
+Nov 30 09:06:35 gateway sshd[1895]: Postponed keyboard-interactive for invalid user admin from 198.51.100.20 port 54105 ssh2 [preauth]
+Nov 30 09:06:35 gateway sshd[1897]: pam_unix(sshd:auth): check pass; user unknown
+Nov 30 09:06:35 gateway sshd[1897]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20 
+Nov 30 09:06:37 gateway sshd[1895]: error: PAM: Authentication failure for illegal user admin from 198.51.100.20
+Nov 30 09:06:37 gateway sshd[1895]: Failed keyboard-interactive/pam for invalid user admin from 198.51.100.20 port 54105 ssh2
+Nov 30 09:06:37 gateway sshd[1895]: Connection closed by invalid user admin 198.51.100.20 port 54105 [preauth]
+Nov 30 09:06:37 gateway sshd[1900]: Invalid user oracle from 198.51.100.20 port 42465
+Nov 30 09:06:37 gateway sshd[1900]: Postponed keyboard-interactive for invalid user oracle from 198.51.100.20 port 42465 ssh2 [preauth]
+Nov 30 09:06:37 gateway sshd[1902]: pam_unix(sshd:auth): check pass; user unknown
+Nov 30 09:06:37 gateway sshd[1902]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20 
+Nov 30 09:06:39 gateway sshd[1900]: error: PAM: Authentication failure for illegal user oracle from 198.51.100.20
+Nov 30 09:06:39 gateway sshd[1900]: Failed keyboard-interactive/pam for invalid user oracle from 198.51.100.20 port 42465 ssh2
+Nov 30 09:06:39 gateway sshd[1900]: Connection closed by invalid user oracle 198.51.100.20 port 42465 [preauth]
+Nov 30 09:06:40 gateway sshd[1905]: Invalid user test from 198.51.100.20 port 40051
+Nov 30 09:06:40 gateway sshd[1905]: Postponed keyboard-interactive for invalid user test from 198.51.100.20 port 40051 ssh2 [preauth]
+Nov 30 09:06:40 gateway sshd[1907]: pam_unix(sshd:auth): check pass; user unknown
+Nov 30 09:06:40 gateway sshd[1907]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20 
+Nov 30 09:06:41 gateway sshd[1905]: error: PAM: Authentication failure for illegal user test from 198.51.100.20
+Nov 30 09:06:41 gateway sshd[1905]: Failed keyboard-interactive/pam for invalid user test from 198.51.100.20 port 40051 ssh2
+Nov 30 09:06:42 gateway sshd[1905]: Connection closed by invalid user test 198.51.100.20 port 40051 [preauth]
+Nov 30 09:06:42 gateway sshd[1912]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20  user=ubuntu
+Nov 30 09:06:44 gateway sshd[1910]: error: PAM: Authentication failure for ubuntu from 198.51.100.20
+Nov 30 09:06:44 gateway sshd[1910]: Connection closed by authenticating user ubuntu 198.51.100.20 port 38569 [preauth]
+Nov 30 09:06:44 gateway sshd[1915]: Invalid user guest from 198.51.100.20 port 43143
+Nov 30 09:06:44 gateway sshd[1915]: Postponed keyboard-interactive for invalid user guest from 198.51.100.20 port 43143 ssh2 [preauth]
+Nov 30 09:06:44 gateway sshd[1917]: pam_unix(sshd:auth): check pass; user unknown
+Nov 30 09:06:44 gateway sshd[1917]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=198.51.100.20 
+Nov 30 09:06:46 gateway sshd[1915]: error: PAM: Authentication failure for illegal user guest from 198.51.100.20
+Nov 30 09:06:46 gateway sshd[1915]: Failed keyboard-interactive/pam for invalid user guest from 198.51.100.20 port 43143 ssh2
+Nov 30 09:06:47 gateway sshd[1915]: Connection closed by invalid user guest 198.51.100.20 port 43143 [preauth]
+Nov 30 09:06:47 gateway sshd[1923]: pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=192.0.2.30  user=deploy
+Nov 30 09:06:49 gateway sshd[1921]: error: PAM: Authentication failure for deploy from 192.0.2.30
+Nov 30 09:06:49 gateway sshd[1921]: Connection closed by authenticating user deploy 192.0.2.30 port 50923 [preauth]
+Nov 30 09:06:49 gateway sshd[1926]: Accepted keyboard-interactive/pam for deploy from 192.0.2.30 port 41539 ssh2
+Nov 30 09:06:49 gateway sshd[1926]: pam_unix(sshd:session): session opened for user deploy(uid=30033) by deploy(uid=0)
+Nov 30 09:06:49 gateway sshd[1938]: Received disconnect from 192.0.2.30 port 41539:11: disconnected by user
+Nov 30 09:06:49 gateway sshd[1938]: Disconnected from user deploy 192.0.2.30 port 41539
+Nov 30 09:06:49 gateway sshd[1926]: pam_unix(sshd:session): session closed for user deploy
