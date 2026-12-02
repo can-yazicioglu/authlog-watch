@@ -56,6 +56,11 @@ def _evidence_line(finding: Finding) -> str | None:
     return "  ".join(f"{key}={value}" for key, value in evidence.items())
 
 
+def _count(number: int, noun: str) -> str:
+    """Return a number with its noun, such as "1 event" or "1,234 events"."""
+    return f"{number:,} {noun}" if number == 1 else f"{number:,} {noun}s"
+
+
 def _range_clause(result: ScanResult) -> str:
     """Describe the time range a scan was limited to, for the report header.
 
@@ -76,8 +81,8 @@ def _range_clause(result: ScanResult) -> str:
 def render_text(result: ScanResult, use_color: bool) -> str:
     """Render a scan result as aligned, human-readable terminal output."""
     header = (
-        f"authlog-watch  scanned {result.lines_read:,} lines, "
-        f"parsed {result.events_parsed:,} events{_range_clause(result)}"
+        f"authlog-watch  scanned {_count(result.lines_read, 'line')}, "
+        f"parsed {_count(result.events_parsed, 'event')}{_range_clause(result)}"
     )
     if not result.findings:
         return f"{header}, nothing suspicious found"
@@ -106,7 +111,7 @@ def render_text(result: ScanResult, use_color: bool) -> str:
         counts[finding.severity] = counts.get(finding.severity, 0) + 1
     ordered = sorted(counts.items(), key=lambda item: -int(item[0]))
     counts_text = ", ".join(f"{count} {severity.name.lower()}" for severity, count in ordered)
-    lines.append(f"{len(result.findings)} findings  ({counts_text})")
+    lines.append(f"{_count(len(result.findings), 'finding')}  ({counts_text})")
 
     return "\n".join(lines)
 

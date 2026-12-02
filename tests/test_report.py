@@ -77,3 +77,12 @@ def test_header_names_each_bound_of_the_range() -> None:
         result.findings = []
         assert _header(result) == f"{header}, nothing suspicious found"
 
+
+def test_one_line_event_or_finding_is_singular() -> None:
+    """A count of one takes the singular, any other count the plural."""
+    result = ScanResult(findings=[_finding("192.0.2.77")], events_parsed=1, lines_read=1)
+    one = render_text(result, use_color=False)
+    assert one.splitlines()[0] == "authlog-watch  scanned 1 line, parsed 1 event"
+    assert one.splitlines()[-1] == "1 finding  (1 medium)"
+    none = render_text(ScanResult(), use_color=False)
+    assert none == "authlog-watch  scanned 0 lines, parsed 0 events, nothing suspicious found"
