@@ -12,6 +12,7 @@ line is never fatal: callers get ``None`` back instead of an exception.
 from __future__ import annotations
 
 import calendar
+import dataclasses
 import functools
 import ipaddress
 import re
@@ -113,6 +114,12 @@ _FIXED_PATTERNS: list[tuple[re.Pattern[str], EventType]] = [
 # apart. So a reading of a year-less timestamp at most this far from the
 # line before is closer to it than any reading in another year.
 _CLOSEST_REACH = timedelta(days=182)
+
+# A log cannot reach into the future. When the current year would date an
+# event of a log further ahead of the clock than this, more than any
+# difference between time zones explains, the log is from the year before,
+# as a December log read in January is.
+_FUTURE_TOLERANCE = timedelta(days=2)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -324,26 +331,129 @@ def parse_line(
 def parse_lines(
     lines: Iterable[str],
     default_year: int | None = None,
+    now: datetime | None = None,
 ) -> tuple[list[LogEvent], int, int]:
     """Parse many lines, returning ``(events, lines_read, lines_unparsed)``.
 
     The previous event's timestamp is threaded through each call to
     :func:`parse_line` so that syslog-format year rollover can be detected
     across the whole stream.
+
+    Without ``default_year``, the syslog lines before the first RFC 3339
+    line take the latest years that date none of them more than two days
+    after ``now`` (default: the current time), so a December log read in
+    January stays in the December before. The lines after an RFC 3339 line
+    take their year from it. The lines are read once.
     """
-    year = default_year if default_year is not None else datetime.now().year
+    if default_year is not None:
+        events, lines_read, lines_unparsed, _ = _parse_from_year(lines, default_year)
+        return events, lines_read, lines_unparsed
+
+    clock = now if now is not None else datetime.now()
+    try:
+        limit = clock + _FUTURE_TOLERANCE
+    except OverflowError:
+        limit = datetime.max
+    events, lines_read, lines_unparsed, leading = _parse_from_year(lines, clock.year, limit)
+    # The first event already starts in a year that keeps it out of the
+    # future, so this only moves a log that runs on for more than a year.
+    year = events[0].timestamp.year if leading else 1
+    while year > 1 and max((events[index].timestamp for index in range(leading)), default=limit) > limit:
+        year -= 1
+        removed = _date_again(events, leading, year)
+        leading -= removed
+        lines_unparsed += removed
+    return events, lines_read, lines_unparsed
+
+
+def _parse_from_year(
+    lines: Iterable[str],
+    year: int,
+    limit: datetime | None = None,
+) -> tuple[list[LogEvent], int, int, int]:
+    """Parse lines with syslog timestamps starting in ``year``.
+
+    With a ``limit``, the first event instead starts in the latest year, up
+    to ``year``, that has its date and does not put it after ``limit``.
+    Returns the events, the number of lines read and of lines not parsed,
+    and how many of the events come before the first RFC 3339 event. Those
+    are the ones whose year follows from the first one.
+    """
     events: list[LogEvent] = []
     lines_read = 0
     lines_unparsed = 0
+    leading = 0
+    anchored = False
     previous: datetime | None = None
+    first_year = year
 
     for line in lines:
         lines_read += 1
+        if previous is None and limit is not None:
+            year = _first_year(line, first_year, limit)
         event = parse_line(line, default_year=year, previous=previous)
         if event is None:
             lines_unparsed += 1
             continue
         events.append(event)
         previous = event.timestamp
+        if not anchored:
+            # An RFC 3339 line starts with its year, a syslog line with a month.
+            if event.raw_line[:1].isdigit():
+                anchored = True
+            else:
+                leading += 1
 
-    return events, lines_read, lines_unparsed
+    return events, lines_read, lines_unparsed, leading
+
+
+def _first_year(line: str, year: int, limit: datetime) -> int:
+    """Return the latest year, from ``year`` back, that has the date of the
+    syslog line ``line`` and does not put it after ``limit``.
+
+    Eight years back always reach a 29 February. Any other line, or a date
+    that no year tried can hold, keeps ``year``.
+    """
+    match = _SYSLOG_LINE_RE.match(line)
+    month = None if match is None else _MONTH_NUMBERS.get(match.group("month"))
+    if match is None or month is None:
+        return year
+    try:
+        hour, minute, second = map(int, match.group("time").split(":"))
+        day = int(match.group("day"))
+    except ValueError:
+        return year
+    for candidate in range(year, max(year - 8, 0), -1):
+        try:
+            stamp = datetime(candidate, month, day, hour, minute, second)
+        except ValueError:
+            continue  # Not a real date in that year, such as 29 February.
+        if stamp <= limit:
+            return candidate
+    return year
+
+
+def _date_again(events: list[LogEvent], leading: int, year: int) -> int:
+    """Date the first ``leading`` events again as if their syslog timestamps
+    started in ``year``, in place.
+
+    An event whose day does not exist where it lands, such as 29 February in
+    a year without one, is removed, as reading its line in that year would
+    leave it unparsed. A line the first reading left unparsed for that
+    reason stays unparsed. Returns how many events were removed.
+    """
+    kept = 0
+    previous: datetime | None = None
+    for index in range(leading):
+        event = events[index]
+        stamp = event.timestamp
+        timestamp = _date_in_closest_year(
+            stamp.month, stamp.day, stamp.hour, stamp.minute, stamp.second, year, previous
+        )
+        if timestamp is None:
+            continue
+        events[kept] = dataclasses.replace(event, timestamp=timestamp)
+        kept += 1
+        previous = timestamp
+    del events[kept:leading]
+    return leading - kept

@@ -82,7 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--year",
         type=int,
         default=None,
-        help="Year to assume for syslog timestamps that omit it. Default: current year",
+        help=(
+            "Year to assume for syslog timestamps that omit it. Default: the "
+            "current year, moved back for a log it would date more than two days "
+            "into the future"
+        ),
     )
     parser.add_argument(
         "--no-color",

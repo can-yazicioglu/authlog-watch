@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from authlog_watch.models import EventType, LogEvent
@@ -268,6 +268,196 @@ def test_29_february_takes_the_nearest_leap_year() -> None:
     events, lines_read, lines_unparsed = parse_lines(lines, default_year=2023)
     assert (lines_read, lines_unparsed) == (2, 0)
     assert [event.timestamp for event in events] == [datetime(2023, 12, 31, 23, 0), datetime(2024, 2, 29, 10, 0)]
+
+
+_DECEMBER_TO_JANUARY = [
+    "Dec 30 22:00:00 host sshd[1]: Failed password for root from 192.0.2.50 port 41000 ssh2\n",
+    "Dec 31 23:58:00 host sshd[2]: Failed password for root from 192.0.2.50 port 41001 ssh2\n",
+    "Jan  2 08:00:00 host sshd[3]: Failed password for root from 192.0.2.50 port 41002 ssh2\n",
+]
+
+
+def test_log_from_december_read_in_january_keeps_its_year() -> None:
+    """Read on 3 January without a year, a log that began in December is not
+    dated a year ahead: the current year would put it in the future, so it
+    is read from the year before.
+    """
+    events, _, _ = parse_lines(_DECEMBER_TO_JANUARY, now=datetime(2027, 1, 3, 9, 0))
+    assert [event.timestamp for event in events] == [
+        datetime(2026, 12, 30, 22, 0),
+        datetime(2026, 12, 31, 23, 58),
+        datetime(2027, 1, 2, 8, 0),
+    ]
+
+
+def test_parse_lines_checks_the_current_time_without_a_clock() -> None:
+    """Without now, a line that the current year would date ten days ahead
+    of the current time is from the year before.
+    """
+    ahead = datetime.now().replace(microsecond=0) + timedelta(days=10)
+    if (ahead.month, ahead.day) == (2, 29):
+        ahead += timedelta(days=1)  # The year before has no 29 February.
+    line = f"{ahead:%b %d %H:%M:%S} host sshd[1]: Failed password for root from 192.0.2.50 port 41000 ssh2\n"
+    events, _, _ = parse_lines([line])
+    assert [event.timestamp for event in events] == [ahead.replace(year=ahead.year - 1)]
+
+
+def test_current_year_is_kept_for_a_log_that_is_not_ahead() -> None:
+    """A log that fits the current year keeps it, and a line up to two days
+    ahead of the clock, as a host in another time zone can write, does not
+    move the log back a year.
+    """
+    line = "Jan 12 03:14:02 host sshd[1]: Failed password for root from 203.0.113.44 port 51234 ssh2\n"
+    for now in (datetime(2026, 12, 2, 19, 0), datetime(2026, 1, 12, 3, 0), datetime(2026, 1, 10, 3, 15)):
+        events, _, _ = parse_lines([line], now=now)
+        assert events[0].timestamp == datetime(2026, 1, 12, 3, 14, 2), now
+
+
+def test_given_year_is_kept_even_ahead_of_the_clock() -> None:
+    """An explicit default_year always wins."""
+    events, _, _ = parse_lines(_DECEMBER_TO_JANUARY, default_year=2027, now=datetime(2027, 1, 3, 9, 0))
+    assert events[0].timestamp == datetime(2027, 12, 30, 22, 0)
+
+
+def test_log_with_written_years_is_never_moved() -> None:
+    """RFC 3339 lines carry their year. One dated ahead of the clock stays as
+    written, and so do the syslog lines read with it.
+    """
+    lines = [
+        "Jan 12 03:14:02 host sshd[1]: Failed password for root from 203.0.113.44 port 51234 ssh2\n",
+        "2026-03-01T10:00:00+00:00 host sshd[2]: Failed password for root from 203.0.113.44 port 51235 ssh2\n",
+    ]
+    events, _, _ = parse_lines(lines, now=datetime(2026, 1, 12, 4, 0))
+    assert [event.timestamp for event in events] == [
+        datetime(2026, 1, 12, 3, 14, 2),
+        datetime(2026, 3, 1, 10, 0),
+    ]
+
+
+def test_parse_lines_reads_its_lines_once() -> None:
+    """Lines can come from an iterable that can only be read once, such as
+    an open file, and are still dated in the year before.
+    """
+    events, lines_read, _ = parse_lines(iter(_DECEMBER_TO_JANUARY), now=datetime(2027, 1, 3, 9, 0))
+    assert lines_read == 3
+    assert [event.timestamp for event in events] == [
+        datetime(2026, 12, 30, 22, 0),
+        datetime(2026, 12, 31, 23, 58),
+        datetime(2027, 1, 2, 8, 0),
+    ]
+
+
+def test_a_line_more_than_two_days_ahead_moves_the_log_back() -> None:
+    """Two days ahead of the clock is the most a log can be, one second more
+    and it is from the year before.
+    """
+    line = "Jan 12 03:14:02 host sshd[1]: Failed password for root from 203.0.113.44 port 51234 ssh2\n"
+    events, _, _ = parse_lines([line], now=datetime(2026, 1, 10, 3, 14, 2))
+    assert events[0].timestamp == datetime(2026, 1, 12, 3, 14, 2)
+    events, _, _ = parse_lines([line], now=datetime(2026, 1, 10, 3, 14, 1))
+    assert events[0].timestamp == datetime(2025, 1, 12, 3, 14, 2)
+
+
+def test_a_log_longer_than_a_year_moves_back_as_far_as_it_takes() -> None:
+    """A log that ran for more than a year, read just after it ends, moves
+    back until its last line is no longer ahead of the clock.
+    """
+    stamps = ["Dec 20 09:00:00", "Apr  1 10:00:00", "Aug  1 11:00:00", "Dec  1 12:00:00", "Jan 10 13:00:00"]
+    lines = [_failure(stamp, 50000 + i) for i, stamp in enumerate(stamps)]
+    events, lines_read, lines_unparsed = parse_lines(iter(lines), now=datetime(2026, 1, 12, 8, 0))
+    assert (lines_read, lines_unparsed) == (5, 0)
+    assert [event.timestamp for event in events] == [
+        datetime(2024, 12, 20, 9, 0),
+        datetime(2025, 4, 1, 10, 0),
+        datetime(2025, 8, 1, 11, 0),
+        datetime(2025, 12, 1, 12, 0),
+        datetime(2026, 1, 10, 13, 0),
+    ]
+
+
+def test_rfc_3339_lines_ahead_of_the_clock_do_not_hold_back_syslog_lines() -> None:
+    """An RFC 3339 line keeps the time it was written with, even ahead of the
+    clock, and the syslog lines before it still move to the year before.
+    """
+    lines = [
+        _failure("Dec 30 22:00:00", 50000),
+        _failure("Dec 31 23:58:00", 50001),
+        "2027-01-06T10:00:00+00:00 host sshd[3]: Failed password for root from 203.0.113.9 port 50002 ssh2\n",
+    ]
+    events, _, _ = parse_lines(lines, now=datetime(2027, 1, 3, 9, 0))
+    assert [event.timestamp for event in events] == [
+        datetime(2026, 12, 30, 22, 0),
+        datetime(2026, 12, 31, 23, 58),
+        datetime(2027, 1, 6, 10, 0),
+    ]
+
+
+def test_29_february_first_takes_the_latest_leap_year() -> None:
+    """A log that starts on 29 February starts in the latest leap year that
+    keeps it out of the future, not unparsed in the current year.
+    """
+    stamps = ["Feb 29 10:00:00", "May  2 10:00:00", "Aug  1 10:00:00", "Nov 18 10:00:00", "Mar 17 10:00:00"]
+    lines = [_failure(stamp, 50000 + i) for i, stamp in enumerate(stamps)]
+    events, lines_read, lines_unparsed = parse_lines(lines, now=datetime(2009, 8, 28, 12, 0))
+    assert (lines_read, lines_unparsed) == (5, 0)
+    assert [event.timestamp for event in events] == [
+        datetime(2008, 2, 29, 10, 0),
+        datetime(2008, 5, 2, 10, 0),
+        datetime(2008, 8, 1, 10, 0),
+        datetime(2008, 11, 18, 10, 0),
+        datetime(2009, 3, 17, 10, 0),
+    ]
+
+
+def test_a_long_log_moves_back_no_further_than_it_has_to() -> None:
+    """Moving one year at a time finds the latest years that keep a log out
+    of the future, even where half a year between two lines reads one way
+    across a 29 February and the other way without it.
+    """
+    stamps = [
+        "Jun 13 10:00:00", "Oct 27 10:00:00", "Jan 16 10:00:00",
+        "Jun 24 04:18:35", "Dec 24 04:18:35", "Mar 17 10:00:00",
+    ]
+    lines = [_failure(stamp, 50000 + i) for i, stamp in enumerate(stamps)]
+    events, _, _ = parse_lines(lines, now=datetime(2015, 12, 8, 12, 0))
+    assert [event.timestamp for event in events] == [
+        datetime(2014, 6, 13, 10, 0),
+        datetime(2014, 10, 27, 10, 0),
+        datetime(2015, 1, 16, 10, 0),
+        datetime(2015, 6, 24, 4, 18, 35),
+        datetime(2014, 12, 24, 4, 18, 35),
+        datetime(2015, 3, 17, 10, 0),
+    ]
+    events_with_year, _, _ = parse_lines(lines, default_year=2014)
+    assert events_with_year == events
+
+
+def test_29_february_that_moves_into_a_year_without_one_is_unparsed() -> None:
+    """When a log longer than a year moves back into years where its 29
+    February line cannot fall, that line counts as unparsed, as it would
+    when read with that year given.
+    """
+    stamps = ["Feb 29 10:00:00", "Jul  1 10:00:00", "Nov  1 10:00:00", "Mar  1 10:00:00", "May 20 10:00:00"]
+    lines = [_failure(stamp, 50000 + i) for i, stamp in enumerate(stamps)]
+    events, lines_read, lines_unparsed = parse_lines(lines, now=datetime(2028, 6, 1, 8, 0))
+    assert (lines_read, lines_unparsed) == (5, 1)
+    assert [event.timestamp for event in events] == [
+        datetime(2027, 7, 1, 10, 0),
+        datetime(2027, 11, 1, 10, 0),
+        datetime(2028, 3, 1, 10, 0),
+        datetime(2028, 5, 20, 10, 0),
+    ]
+
+
+def test_the_ends_of_the_calendar_do_not_crash() -> None:
+    """A clock at the last day a date can hold, or a log that would have to
+    move before year 1, is read without an error.
+    """
+    line = "Jan  5 10:00:00 host sshd[1]: Failed password for root from 203.0.113.44 port 51234 ssh2\n"
+    events, _, _ = parse_lines([line], now=datetime(9999, 12, 31, 23, 0))
+    assert events[0].timestamp == datetime(9999, 1, 5, 10, 0)
+    events, _, _ = parse_lines([line], now=datetime(1, 1, 1, 5, 0))
+    assert events[0].timestamp == datetime(1, 1, 5, 10, 0)
 
 
 def test_sshd_session_process_is_read() -> None:
