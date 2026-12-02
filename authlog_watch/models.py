@@ -119,12 +119,26 @@ class Finding:
 
 @dataclass
 class ScanResult:
-    """The outcome of scanning an auth log: findings plus parse statistics."""
+    """The outcome of scanning an auth log: findings plus parse statistics.
+
+    ``since`` and ``until`` are the time range the findings were judged on,
+    when the scan was limited to one, and ``events_in_range`` is how many of
+    the parsed events fell inside it. All three stay ``None`` for a scan of
+    the whole log.
+    """
 
     findings: list[Finding] = field(default_factory=list)
     events_parsed: int = 0
     lines_read: int = 0
     lines_unparsed: int = 0
+    since: datetime | None = None
+    until: datetime | None = None
+    events_in_range: int | None = None
+
+    @property
+    def has_range(self) -> bool:
+        """Return True if the scan was limited to a time range."""
+        return self.since is not None or self.until is not None
 
     @property
     def max_severity(self) -> Severity:
@@ -134,11 +148,20 @@ class ScanResult:
         return max(finding.severity for finding in self.findings)
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-safe dict representation of this scan result."""
-        return {
+        """Return a JSON-safe dict representation of this scan result.
+
+        The range keys are added only for a scan limited to a time range, so
+        the output for a whole log keeps exactly its earlier keys.
+        """
+        result: dict[str, Any] = {
             "findings": [finding.to_dict() for finding in self.findings],
             "events_parsed": self.events_parsed,
             "lines_read": self.lines_read,
             "lines_unparsed": self.lines_unparsed,
             "max_severity": self.max_severity.label,
         }
+        if self.has_range:
+            result["since"] = self.since.isoformat() if self.since is not None else None
+            result["until"] = self.until.isoformat() if self.until is not None else None
+            result["events_in_range"] = self.events_in_range
+        return result

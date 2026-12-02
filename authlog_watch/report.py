@@ -56,19 +56,33 @@ def _evidence_line(finding: Finding) -> str | None:
     return "  ".join(f"{key}={value}" for key, value in evidence.items())
 
 
+def _range_clause(result: ScanResult) -> str:
+    """Describe the time range a scan was limited to, for the report header.
+
+    For example ", 20 since 2026-01-12T03:15:00 and before
+    2026-01-12T04:00:00". Empty for a scan of the whole log.
+    """
+    if not result.has_range:
+        return ""
+    bounds = []
+    if result.since is not None:
+        bounds.append(f"since {result.since.isoformat()}")
+    if result.until is not None:
+        bounds.append(f"before {result.until.isoformat()}")
+    count = "" if result.events_in_range is None else f"{result.events_in_range:,} "
+    return f", {count}{' and '.join(bounds)}"
+
+
 def render_text(result: ScanResult, use_color: bool) -> str:
     """Render a scan result as aligned, human-readable terminal output."""
-    if not result.findings:
-        return (
-            f"authlog-watch  scanned {result.lines_read:,} lines, "
-            f"parsed {result.events_parsed:,} events, nothing suspicious found"
-        )
-
-    lines: list[str] = [
+    header = (
         f"authlog-watch  scanned {result.lines_read:,} lines, "
-        f"parsed {result.events_parsed:,} events",
-        "",
-    ]
+        f"parsed {result.events_parsed:,} events{_range_clause(result)}"
+    )
+    if not result.findings:
+        return f"{header}, nothing suspicious found"
+
+    lines: list[str] = [header, ""]
 
     # IPv4 addresses fit the fixed column. A longer IPv6 address widens it for
     # every row, so the summaries stay aligned.

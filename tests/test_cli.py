@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -170,3 +171,134 @@ def test_text_report_names_keyboard_interactive_method(capsys: pytest.CaptureFix
     assert exit_code == 1
     assert "  CRITICAL  203.0.113.100   successful login as deploy after 5 failed attempts\n" in captured.out
     assert "            method=keyboard-interactive/pam  succeeded=2026-11-30T09:06:35  prior_failures=5\n" in captured.out
+
+
+def _scan_json(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict]:
+    exit_code = main([SAMPLE_LOG, "--json", "--year", "2026", *args])
+    return exit_code, json.loads(capsys.readouterr().out)
+
+
+def test_since_judges_only_events_from_that_time(capsys: pytest.CaptureFixture[str]) -> None:
+    """--since leaves out the spray from before it and says how many events
+    it judged, while events_parsed still counts the whole log.
+    """
+    exit_code, payload = _scan_json(capsys, "--since", "2026-01-12T03:15")
+    assert exit_code == 1
+    assert (payload["events_parsed"], payload["events_in_range"]) == (47, 20)
+    assert (payload["since"], payload["until"]) == ("2026-01-12T03:15:00", None)
+    assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
+        ("success_after_failures", "198.51.100.23"),
+        ("high_volume", "192.0.2.77"),
+    ]
+
+
+def test_until_leaves_out_events_at_its_time(capsys: pytest.CaptureFixture[str]) -> None:
+    """The login at 03:22:30 is not before --until 03:22:30, so no login
+    after failures is reported.
+    """
+    exit_code, payload = _scan_json(capsys, "--until", "2026-01-12T03:22:30")
+    assert exit_code == 1
+    assert (payload["since"], payload["until"], payload["events_in_range"]) == (None, "2026-01-12T03:22:30", 35)
+    assert "success_after_failures" not in {finding["rule"] for finding in payload["findings"]}
+
+
+def test_failures_before_since_are_not_counted(capsys: pytest.CaptureFixture[str]) -> None:
+    """Only the failures inside the range count towards a later login."""
+    _, payload = _scan_json(capsys, "--since", "2026-01-12T03:21", "--min-severity", "critical")
+    assert payload["findings"][0]["evidence"]["prior_failures"] == 3
+
+
+def test_json_keys_keep_their_order(capsys: pytest.CaptureFixture[str]) -> None:
+    """A scan of the whole log has the same keys, in the same order, as
+    before ranges existed, and a range adds its keys after them.
+    """
+    whole = ["findings", "events_parsed", "lines_read", "lines_unparsed", "max_severity"]
+    _, payload = _scan_json(capsys)
+    assert list(payload) == whole
+    _, payload = _scan_json(capsys, "--until", "2026-01-12T04:00")
+    assert list(payload) == [*whole, "since", "until", "events_in_range"]
+
+
+def test_text_header_names_the_range(capsys: pytest.CaptureFixture[str]) -> None:
+    """The text report says how many events the range held, and a quiet
+    range exits 0.
+    """
+    exit_code = main([SAMPLE_LOG, "--no-color", "--year", "2026", "--since", "2026-01-12T05:00"])
+    assert exit_code == 0
+    assert capsys.readouterr().out == (
+        "authlog-watch  scanned 66 lines, parsed 47 events, "
+        "6 since 2026-01-12T05:00:00, nothing suspicious found\n"
+    )
+
+
+def test_spans_count_back_from_one_moment(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--since 4h --until 3h is exactly an hour, counted from the same whole
+    second, and that clock also gives the log its year.
+    """
+    monkeypatch.setattr("authlog_watch.cli._now", lambda: datetime(2031, 1, 12, 6, 30, 15, 987654))
+    exit_code = main([SAMPLE_LOG, "--json", "--since", "4h", "--until", "3h"])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert (payload["since"], payload["until"]) == ("2031-01-12T02:30:15", "2031-01-12T03:30:15")
+    assert payload["events_in_range"] == 36
+    assert payload["findings"][0]["evidence"]["succeeded_at"] == "2031-01-12T03:22:30"
+
+
+def test_equal_bounds_judge_nothing(capsys: pytest.CaptureFixture[str]) -> None:
+    """A range that starts where it ends is empty, not an error."""
+    exit_code = main(
+        [SAMPLE_LOG, "--no-color", "--year", "2026"]
+        + ["--since", "2026-01-12T03:00", "--until", "2026-01-12 03:00:00"]
+    )
+    assert exit_code == 0
+    assert capsys.readouterr().out == (
+        "authlog-watch  scanned 66 lines, parsed 47 events, 0 since 2026-01-12T03:00:00 "
+        "and before 2026-01-12T03:00:00, nothing suspicious found\n"
+    )
+
+
+def test_since_yesterday_on_a_december_log_read_in_january(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """On 3 January, yesterday is 2 January, and the December lines of the
+    log are dated in the year before, so they stay out of the range.
+    """
+    log = tmp_path / "auth.log"
+    log.write_text(
+        "Dec 30 22:00:00 host sshd[1]: Failed password for root from 192.0.2.50 port 41000 ssh2\n"
+        "Dec 31 23:58:00 host sshd[2]: Failed password for root from 192.0.2.50 port 41001 ssh2\n"
+        "Jan  2 08:00:00 host sshd[3]: Failed password for root from 192.0.2.50 port 41002 ssh2\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("authlog_watch.cli._now", lambda: datetime(2027, 1, 3, 9, 0))
+    exit_code = main([str(log), "--json", "--since", "yesterday"])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 0
+    assert payload["since"] == "2027-01-02T00:00:00"
+    assert (payload["events_parsed"], payload["events_in_range"]) == (3, 1)
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--since", "soon"], "argument --since: 'soon' is not a date and time such as 2026-01-12T03:15"),
+        (["--until", "2026-01-12T03:15Z"], "argument --until: '2026-01-12T03:15Z' has a UTC offset"),
+        (["--since", "2026-02-30"], "argument --since: '2026-02-30' is not a real date and time"),
+        (
+            ["--since", "2026-01-12T04:00", "--until", "2026-01-12T03:00"],
+            "--since 2026-01-12T04:00:00 is later than --until 2026-01-12T03:00:00",
+        ),
+    ],
+)
+def test_unreadable_range_is_a_usage_error(
+    capsys: pytest.CaptureFixture[str], args: list[str], message: str
+) -> None:
+    """A range that cannot be read or ends before it starts exits 2 before
+    the log is read.
+    """
+    with pytest.raises(SystemExit) as exc_info:
+        main(["/nonexistent/path/auth.log", *args])
+    assert exc_info.value.code == 2
+    assert message in capsys.readouterr().err

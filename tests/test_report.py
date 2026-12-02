@@ -50,3 +50,30 @@ def test_ipv6_report_widens_ip_column_for_every_row() -> None:
         "  MEDIUM    192.0.2.77" + " " * (len(long_ip) - len("192.0.2.77")) + " 11 failed attempts as root",
     ]
     assert len({line.index("11 failed") for line in lines}) == 1
+
+
+def _header(result: ScanResult) -> str:
+    return render_text(result, use_color=False).splitlines()[0]
+
+
+def test_header_names_each_bound_of_the_range() -> None:
+    """The header says how many events a range held and which bounds it had."""
+    since, until = datetime(2026, 1, 12, 3, 15), datetime(2026, 1, 12, 4, 0)
+    whole = "authlog-watch  scanned 66 lines, parsed 47 events"
+    cases = [
+        ({}, whole),
+        ({"since": since, "events_in_range": 20}, f"{whole}, 20 since 2026-01-12T03:15:00"),
+        ({"until": until, "events_in_range": 1234}, f"{whole}, 1,234 before 2026-01-12T04:00:00"),
+        (
+            {"since": since, "until": until, "events_in_range": 9},
+            f"{whole}, 9 since 2026-01-12T03:15:00 and before 2026-01-12T04:00:00",
+        ),
+        ({"since": since}, f"{whole}, since 2026-01-12T03:15:00"),
+    ]
+    for fields, header in cases:
+        result = ScanResult(events_parsed=47, lines_read=66, **fields)
+        result.findings = [_finding("192.0.2.77")]
+        assert _header(result) == header
+        result.findings = []
+        assert _header(result) == f"{header}, nothing suspicious found"
+

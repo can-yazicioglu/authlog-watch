@@ -5,15 +5,21 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from datetime import datetime
 
 from authlog_watch import __version__
 from authlog_watch.detectors import DetectorConfig, run_detectors
 from authlog_watch.models import ScanResult, Severity
 from authlog_watch.parser import parse_lines
 from authlog_watch.report import render_json, render_text
+from authlog_watch.timerange import events_in_range, parse_time
 
 _DEFAULTS = DetectorConfig()
 _SEVERITY_CHOICES = ["info", "low", "medium", "high", "critical"]
+
+# The clock that spans such as "2h" count back from, and that the year of
+# syslog timestamps is checked against. Tests replace it.
+_now = datetime.now
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -89,6 +95,22 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--since",
+        metavar="TIME",
+        default=None,
+        help=(
+            "Judge only events at or after TIME: a local date and time such as "
+            "2026-01-12T03:15, a span before now such as 30m, 2h or 7d, today, "
+            "yesterday or now. Default: the start of the log"
+        ),
+    )
+    parser.add_argument(
+        "--until",
+        metavar="TIME",
+        default=None,
+        help="Judge only events before TIME, given as for --since. Default: the end of the log",
+    )
+    parser.add_argument(
         "--no-color",
         action="store_true",
         help="Disable ANSI colour",
@@ -105,10 +127,27 @@ def main(argv: list[str] | None = None) -> int:
     """Run the authlog-watch CLI and return a process exit code.
 
     Exit codes: 0 when no findings meet ``--min-severity``, 1 when at least
-    one does, 2 for usage errors, a missing file, or a permission error.
+    one does, 2 for usage errors, a missing file, or a permission error. A
+    ``--since`` or ``--until`` value that cannot be read, or a ``--since``
+    later than ``--until``, is a usage error.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    # Both bounds count back from the same moment, so "--since 2h --until 1h"
+    # is exactly one hour long.
+    now = _now().replace(microsecond=0)
+    bounds: dict[str, datetime | None] = {}
+    for flag, value in (("--since", args.since), ("--until", args.until)):
+        try:
+            bounds[flag] = None if value is None else parse_time(value, now)
+        except ValueError as error:
+            parser.error(f"argument {flag}: {error}")
+    since, until = bounds["--since"], bounds["--until"]
+    # Equal bounds are an empty range rather than an error. A job that runs
+    # every hour gets them in the hour that repeats when the clocks go back.
+    if since is not None and until is not None and since > until:
+        parser.error(f"--since {since.isoformat()} is later than --until {until.isoformat()}")
 
     try:
         if args.path == "-":
@@ -127,7 +166,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
-    events, lines_read, lines_unparsed = parse_lines(lines, default_year=args.year)
+    events, lines_read, lines_unparsed = parse_lines(lines, default_year=args.year, now=now)
+    # Every line is parsed, even outside the range, so that syslog timestamps
+    # keep their year across a new year.
+    has_range = since is not None or until is not None
+    judged = events_in_range(events, since, until) if has_range else events
 
     config = DetectorConfig(
         volume_threshold=args.volume_threshold,
@@ -136,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
         spray_threshold=args.spray_threshold,
         success_after_failures=args.success_after_failures,
     )
-    findings = run_detectors(events, config)
+    findings = run_detectors(judged, config)
 
     min_severity = Severity[args.min_severity.upper()]
     findings = [finding for finding in findings if finding.severity >= min_severity]
@@ -146,6 +189,9 @@ def main(argv: list[str] | None = None) -> int:
         events_parsed=len(events),
         lines_read=lines_read,
         lines_unparsed=lines_unparsed,
+        since=since,
+        until=until,
+        events_in_range=len(judged) if has_range else None,
     )
 
     use_color = (
