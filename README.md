@@ -4,7 +4,7 @@
 
 A command line tool that reads a Linux SSH auth log and reports which source IPs are showing brute force behaviour.
 
-[Quick start](#quick-start) · [Detection rules](#detection-rules) · [Exit codes](#exit-codes) · [Limitations](#limitations)
+[Quick start](#quick-start) · [Detection rules](#detection-rules) · [Time ranges](#time-ranges) · [Exit codes](#exit-codes) · [Limitations](#limitations)
 
 ## Why
 
@@ -46,8 +46,14 @@ cat /var/log/auth.log | authlog-watch -
 # Emit JSON for feeding into another tool
 authlog-watch samples/auth.log --json
 
-# Typical cron job: only mail when something critical shows up
-authlog-watch --min-severity critical --no-color > /tmp/authlog-watch.out
+# Judge only the last hour, or a fixed stretch of local time
+authlog-watch /var/log/auth.log --since 1h
+authlog-watch samples/auth.log --year 2026 --since 2026-01-12T03:00 --until 2026-01-12T04:00
+
+# Typical cron job, run at the start of every hour: judge the hour that just
+# ended, and only mail when something critical shows up in it
+authlog-watch --since "$(date -d '1 hour ago' +%Y-%m-%dT%H:00)" --until "$(date +%Y-%m-%dT%H:00)" \
+    --min-severity critical --no-color > /tmp/authlog-watch.out
 if [ $? -eq 1 ]; then
     mail -s "authlog-watch: critical finding on $(hostname)" security@example.com < /tmp/authlog-watch.out
 fi
@@ -97,9 +103,32 @@ authlog-watch  scanned 66 lines, parsed 47 events
 | `--window-threshold` | `5` | Failures inside the window to count as a burst |
 | `--spray-threshold` | `5` | Distinct usernames from one IP to count as spraying |
 | `--success-after-failures` | `3` | Failures before a success to flag it as critical |
-| `--year` | current year | Year to assume for syslog timestamps that omit one |
+| `--since` | start of the log | Judge only events at or after this time, see [Time ranges](#time-ranges) |
+| `--until` | end of the log | Judge only events before this time |
+| `--year` | current year or earlier | Year to assume for syslog timestamps that omit one, see [Log formats supported](#log-formats-supported) |
 | `--no-color` | off | Disable ANSI colour, also respects the `NO_COLOR` environment variable |
 | `--version` | | Print the version and exit |
+
+## Time ranges
+
+`--since` and `--until` limit the events the rules judge to a stretch of time. `--since` keeps the events at or after its time and `--until` the events before its time, so ranges that meet, such as `--since yesterday --until today` and `--since today`, never share an event. Leave one out and the range runs to that end of the log. Both take one of these forms:
+
+| Form | Examples | Meaning |
+| --- | --- | --- |
+| Date | `2026-01-12` | Midnight at the start of that day |
+| Date and time | `2026-01-12T03:15`, `2026-01-12 03:15:20`, `2026-01-12T03:15:20.5` | That moment, to the minute, the second or a fraction of a second |
+| Span | `90s`, `30m`, `2h`, `7d`, `2w`, `1h30m` | That long before now, in seconds, minutes, hours, days or weeks |
+| Keyword | `today`, `yesterday`, `now` | Midnight today, midnight yesterday, or now |
+
+Times are local wall-clock times, compared with the timestamps of the log as written, the same way the rules compare them. A UTC offset such as `Z` or `+01:00` is refused rather than ignored, since the offsets in the log are discarded too. Spans and keywords count from the clock of the machine running the scan, so for a log copied from a host in another time zone, give the date and time in the log's own time instead. A value that cannot be read, or a `--since` later than `--until`, is a usage error with exit code 2. Equal times make an empty range.
+
+The report header says how many events fell inside the range:
+
+```
+authlog-watch  scanned 66 lines, parsed 47 events, 20 since 2026-01-12T03:15:00
+```
+
+In JSON output, a scan with a range adds three keys: `since` and `until`, each a time such as `"2026-01-12T03:15:00"` or `null` for an open end, and `events_in_range`. A scan of the whole log keeps exactly the keys it had before.
 
 ## Exit codes
 
@@ -123,7 +152,7 @@ Source addresses can be IPv4 or IPv6. Each one is validated and reported in cano
 
 Two timestamp styles are recognised in the same file:
 
-- Traditional syslog with no year, for example `Jan 12 03:14:02`, using `--year` (or the current year) to fill in the missing part, with a rollover correction for logs that cross into a new year.
+- Traditional syslog with no year, for example `Jan 12 03:14:02`. Each line takes the year that puts it closest to the line before, so a log moves into the next year where it crosses one, while days or weeks without an sshd line leave the year as it is. Only a jump of more than half a year between two lines reads as a new year. The first line takes the `--year` value. Without one, the syslog lines before any RFC 3339 line take the latest years that date none of them more than two days after the current time, so a December log read in January stays in the December before.
 - RFC 3339 as written by modern rsyslog and systemd, for example `2026-01-12T03:14:02.123456+00:00`.
 
 ## Development
@@ -152,7 +181,8 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 - A login ends the run of failures that `success_after_failures` counts for its source address, whichever account logs in. Where several people share one address, such as behind NAT, a login by one of them between guesses restarts the count, so a later login by the attacker can go unreported.
 - Each source IP is judged on its own, there is no correlation across many IPs cooperating in the same attack.
 - IPv6 sources are judged per address, not per /64 or other prefix, so an attacker who rotates through addresses in one network can stay below the per-IP thresholds.
-- The tool has no state between runs, so scanning the same log twice reports the same findings twice, nothing is remembered.
+- The tool has no state between runs, so scanning the same log twice reports the same findings twice, nothing is remembered. Runs that each judge their own stretch of time with `--since` and `--until` avoid that.
+- Only the events inside a `--since` and `--until` range count towards a rule. A login inside the range is critical only when enough failures from its address fall inside the range too, so an attack that starts in one hourly run and succeeds in the next can be reported with fewer failures, or not at all. A wider range sees the whole attack, at the cost of judging some events twice.
 - This is a detection aid, not an intrusion prevention system, it does not block, throttle, or otherwise act on anything it finds.
 - Timestamps are compared as naive local times. RFC 3339 offsets are validated and then discarded, since detection only needs relative ordering within a single host's log. A log containing entries from multiple timezones would be ordered incorrectly.
 
@@ -160,7 +190,7 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 
 - [ ] Correlate failures across many source IPs to catch distributed attacks
 - [ ] GeoIP enrichment for source addresses
-- [ ] A `--since` flag to limit the scan to a time range
+- [x] `--since` and `--until` flags to limit the scan to a time range
 - [ ] Read from the systemd journal directly, as an alternative to flat files
 - [ ] A state file so repeated runs only report new activity
 

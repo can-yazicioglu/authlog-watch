@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Add `--since` and `--until` to judge only the events in a stretch of time, given as a local date and time, a span before now such as `2h` or `7d`, or as `today`, `yesterday` or `now`. The text report header then says how many events fell inside the range, and JSON output adds the `since`, `until` and `events_in_range` keys. Without a range the output is unchanged.
+- Keep the year of a syslog-format log across quiet spells. A gap of more than 24 hours between two sshd lines used to move every later line a year back, one more year at each such gap, and a line more than 24 hours older than the one before it, as in logs joined newest first, a year forward. Now only a jump of more than half a year reads as a new year. A 29 February line that follows a line from the year before is now dated in the leap year instead of counting as unparsed.
+- Without `--year`, move a syslog-format log back by whole years when the current year would put any of its lines more than two days into the future. A December log read in January used to be dated almost a year ahead.
+- Say `1 finding`, `1 line` and `1 event` in the text report, not `1 findings`, `1 lines` and `1 events`.
+- In the Python API, `ScanResult` has three new optional fields, `since`, `until` and `events_in_range`, added last with a default of `None`, and a `has_range` property. `parse_lines` takes an optional `now`, the time a log without years is checked against. The new module `authlog_watch.timerange` holds `parse_time` and `events_in_range`.
 - Read authentication lines from `sshd-session` and `sshd-auth`, the processes that OpenSSH 9.8 and 10.0 split the server into. On OpenSSH 9.8 and later, where authentication messages come from `sshd-session`, the tool previously found no events.
 - Parse IPv6 source addresses. Addresses are validated and reported in canonical form, so different spellings of the same address group as one source, and an IPv4-mapped address is reported as plain IPv4. In JSON output, `source_ip` can now hold an IPv6 address, including a zone index such as `fe80::1%eth0`. A line whose address is not valid now counts as unparsed.
 - Widen the text report's address column when a finding has a long IPv6 address. Reports with only IPv4 addresses look the same as before.
