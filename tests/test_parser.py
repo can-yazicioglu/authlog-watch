@@ -218,6 +218,58 @@ def test_parse_lines_counts_and_rollover_fixture() -> None:
     assert any(event.timestamp.year == 2026 and event.timestamp.month == 1 for event in december_test_events)
 
 
+def _failure(stamp: str, port: int) -> str:
+    return f"{stamp} host sshd[{port}]: Failed password for root from 203.0.113.9 port {port} ssh2\n"
+
+
+def test_quiet_days_between_lines_keep_the_year() -> None:
+    """Days without an sshd line are not a new year, so a log with quiet
+    spells between attempts stays in one year.
+    """
+    stamps = ["Mar  3 10:00:00", "Mar  5 10:00:00", "Mar 29 12:00:00"]
+    lines = [_failure(stamp, 50000 + i) for i, stamp in enumerate(stamps)]
+    events, _, _ = parse_lines(lines, default_year=2026)
+    assert [event.timestamp for event in events] == [
+        datetime(2026, 3, 3, 10, 0),
+        datetime(2026, 3, 5, 10, 0),
+        datetime(2026, 3, 29, 12, 0),
+    ]
+
+
+def test_older_lines_after_newer_ones_keep_the_year() -> None:
+    """Logs joined newest first, as cat auth.log auth.log.1 joins them, stay
+    in one year instead of moving the older lines into the next one.
+    """
+    lines = [_failure("Mar  9 12:00:00", 50000), _failure("Mar  2 08:00:00", 50001)]
+    events, _, _ = parse_lines(lines, default_year=2026)
+    assert [event.timestamp for event in events] == [datetime(2026, 3, 9, 12, 0), datetime(2026, 3, 2, 8, 0)]
+
+
+def test_a_long_log_moves_into_each_new_year_once() -> None:
+    """A log kept for more than a year crosses every new year, even with
+    months between its lines.
+    """
+    stamps = ["Nov 20 09:00:00", "Mar  3 10:00:00", "Jul 15 11:00:00", "Oct  1 12:00:00", "Jan  4 13:00:00"]
+    events, _, _ = parse_lines([_failure(stamp, 50000 + i) for i, stamp in enumerate(stamps)], default_year=2024)
+    assert [event.timestamp for event in events] == [
+        datetime(2024, 11, 20, 9, 0),
+        datetime(2025, 3, 3, 10, 0),
+        datetime(2025, 7, 15, 11, 0),
+        datetime(2025, 10, 1, 12, 0),
+        datetime(2026, 1, 4, 13, 0),
+    ]
+
+
+def test_29_february_takes_the_nearest_leap_year() -> None:
+    """A 29 February line after a quiet January is read in the leap year
+    that follows, not dropped because the year before has no such day.
+    """
+    lines = [_failure("Dec 31 23:00:00", 50000), _failure("Feb 29 10:00:00", 50001)]
+    events, lines_read, lines_unparsed = parse_lines(lines, default_year=2023)
+    assert (lines_read, lines_unparsed) == (2, 0)
+    assert [event.timestamp for event in events] == [datetime(2023, 12, 31, 23, 0), datetime(2024, 2, 29, 10, 0)]
+
+
 def test_sshd_session_process_is_read() -> None:
     """OpenSSH 9.8 and later log authentication from sshd-session, and
     OpenSSH 10 adds sshd-auth. Both must be read like plain sshd lines.

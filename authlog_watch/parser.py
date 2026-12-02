@@ -109,7 +109,10 @@ _FIXED_PATTERNS: list[tuple[re.Pattern[str], EventType]] = [
     (_CONNECTION_CLOSED_RE, EventType.CONNECTION_CLOSED_PREAUTH),
 ]
 
-_ROLLOVER_WINDOW = timedelta(hours=24)
+# The same date and time in two different years lie at least 365 days
+# apart. So a reading of a year-less timestamp at most this far from the
+# line before is closer to it than any reading in another year.
+_CLOSEST_REACH = timedelta(days=182)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -172,35 +175,54 @@ def _resolve_syslog_timestamp(
 ) -> datetime | None:
     """Resolve a year-less syslog timestamp to a full ``datetime``.
 
-    The year is assumed to be ``default_year`` for the first event seen, and
-    the previous event's year thereafter. Because that assumption breaks at
-    a year boundary, the result is nudged by one year whenever it would
-    otherwise land more than 24 hours away from ``previous``: more than 24
-    hours in the future rolls it back a year (the classic case of an older,
-    out-of-order December line following a January one), and more than 24
-    hours in the past rolls it forward a year (a December line immediately
-    followed, in file order, by the January of the next year).
+    The first event seen takes ``default_year``. Every later one takes the
+    year of ``previous``, the year before or the year after, whichever puts
+    it closest to ``previous``. So a December line followed, in file order,
+    by a January one moves into the next year, and an older, out-of-order
+    December line after a January one moves back into the year before,
+    while a quiet spell of days or weeks between two lines leaves the year
+    as it is. Only a jump of more than half a year reads as a year boundary.
     """
     month = _MONTH_NUMBERS.get(month_abbr)
     if month is None:
         return None
     try:
-        hour, minute, second = (int(part) for part in time_str.split(":"))
-        year = previous.year if previous is not None else default_year
-        candidate = datetime(year, month, int(day), hour, minute, second)
+        hour, minute, second = map(int, time_str.split(":"))
     except ValueError:
         return None
+    return _date_in_closest_year(month, int(day), hour, minute, second, default_year, previous)
 
-    if previous is not None:
+
+def _date_in_closest_year(
+    month: int,
+    day: int,
+    hour: int,
+    minute: int,
+    second: int,
+    default_year: int,
+    previous: datetime | None,
+) -> datetime | None:
+    """Date a syslog timestamp, see :func:`_resolve_syslog_timestamp`.
+
+    Returns ``None`` when the day does not exist in any year tried, such as
+    29 February after an event in a year that is two years from a leap year.
+    """
+    if previous is None:
+        years: tuple[int, ...] = (default_year,)
+    else:
+        # The year of the previous event comes first, so it wins a tie.
+        years = (previous.year, previous.year - 1, previous.year + 1)
+    closest = None
+    for year in years:
         try:
-            if candidate > previous + _ROLLOVER_WINDOW:
-                candidate = candidate.replace(year=candidate.year - 1)
-            elif candidate < previous - _ROLLOVER_WINDOW:
-                candidate = candidate.replace(year=candidate.year + 1)
+            candidate = datetime(year, month, day, hour, minute, second)
         except ValueError:
-            pass  # Feb 29 landing on a non-leap year after the shift: leave as-is.
-
-    return candidate
+            continue  # Not a real date in that year, such as 29 February.
+        if previous is None or abs(candidate - previous) <= _CLOSEST_REACH:
+            return candidate
+        if closest is None or abs(candidate - previous) < abs(closest - previous):
+            closest = candidate
+    return closest
 
 
 def _match_message(message: str) -> tuple[EventType, re.Match[str], str | None] | None:
