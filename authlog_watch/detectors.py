@@ -27,10 +27,16 @@ class DetectorConfig:
 
 
 def _failures_by_ip(events: list[LogEvent]) -> dict[str, list[LogEvent]]:
-    """Group failed-authentication events by source IP, each list time-sorted."""
+    """Group failed-authentication events by source IP, each list time-sorted.
+
+    A line that repeats an attempt another line counts is left out, so each
+    failed attempt counts once. The rules count :attr:`LogEvent.failed_attempts`
+    of each event, which is more than one for a line rsyslog wrote in place
+    of several.
+    """
     grouped: dict[str, list[LogEvent]] = defaultdict(list)
     for event in events:
-        if event.is_failure:
+        if event.failed_attempts:
             grouped[event.source_ip].append(event)
     for failures in grouped.values():
         failures.sort(key=lambda event: event.timestamp)
@@ -45,7 +51,7 @@ def detect_high_volume(events: list[LogEvent], config: DetectorConfig) -> list[F
     """
     findings: list[Finding] = []
     for ip, failures in _failures_by_ip(events).items():
-        count = len(failures)
+        count = sum(event.failed_attempts for event in failures)
         if count < config.volume_threshold:
             continue
 
@@ -91,15 +97,18 @@ def detect_burst(events: list[LogEvent], config: DetectorConfig) -> list[Finding
 
     for ip, failures in _failures_by_ip(events).items():
         timestamps = [event.timestamp for event in failures]
+        attempts = [event.failed_attempts for event in failures]
         peak_count = 0
         peak_start: datetime | None = None
         peak_end: datetime | None = None
 
         left = 0
+        count = 0
         for right, right_ts in enumerate(timestamps):
+            count += attempts[right]
             while right_ts - timestamps[left] > window:
+                count -= attempts[left]
                 left += 1
-            count = right - left + 1
             if count > peak_count:
                 peak_count = count
                 peak_start = timestamps[left]
@@ -179,7 +188,7 @@ def detect_success_after_failures(
 
     This is the highest-value finding the tool produces: it means the brute
     force may have worked. Only failures strictly before the success, in
-    time order, count towards the threshold.
+    time order, count towards the threshold, each failed attempt once.
     """
     findings: list[Finding] = []
     by_ip: dict[str, list[LogEvent]] = defaultdict(list)
@@ -191,7 +200,7 @@ def detect_success_after_failures(
         failures_so_far = 0
         for event in ip_events:
             if event.is_failure:
-                failures_so_far += 1
+                failures_so_far += event.failed_attempts
                 continue
             if event.is_success and failures_so_far >= config.success_after_failures:
                 findings.append(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -10,6 +11,14 @@ from authlog_watch.models import EventType, LogEvent
 from authlog_watch.parser import parse_line, parse_lines
 
 DATA_DIR = Path(__file__).parent / "data"
+
+
+def _failed_attempts_by_ip(events: list[LogEvent]) -> Counter[str]:
+    """Count the failed attempts of each source address that made any."""
+    counts: Counter[str] = Counter()
+    for event in events:
+        counts[event.source_ip] += event.failed_attempts
+    return +counts
 
 
 def test_failed_password_for_invalid_user() -> None:
@@ -714,6 +723,65 @@ def test_parse_lines_reads_keyboard_interactive_fixture() -> None:
         EventType.CONNECTION_CLOSED_PREAUTH: 4,
     }
     assert lines_unparsed == lines_read - 18
+    assert _failed_attempts_by_ip(events) == {
+        "203.0.113.100": 5,
+        "198.51.100.20": 5,
+        "192.0.2.30": 1,
+    }
+
+
+def test_parse_lines_reads_password_fixture() -> None:
+    """A log captured from an OpenSSH 9.6 server that takes passwords, for
+    guesses whose number is known. 203.0.113.50 guessed once in each of three
+    connections and three times in a fourth, then logged in. 198.51.100.61
+    tried four accounts that do not exist with passwords, one of them twice,
+    and a fifth with a key only. 192.0.2.24 mistyped once and logged in, and
+    203.0.113.75 guessed six times in one connection until sshd closed it.
+    The addresses, host name and account name were changed, and lines that
+    only the test container produced were left out. Each guess counts once.
+    """
+    with open(DATA_DIR / "openssh_password_auth.log", encoding="utf-8") as handle:
+        raw_lines = handle.readlines()
+
+    events, lines_read, lines_unparsed = parse_lines(raw_lines, default_year=2026)
+
+    assert lines_read == len(raw_lines) == 63
+    assert lines_unparsed == lines_read - len(events) == 34
+    assert _failed_attempts_by_ip(events) == {
+        "203.0.113.50": 6,
+        "198.51.100.61": 6,
+        "192.0.2.24": 1,
+        "203.0.113.75": 6,
+    }
+    assert Counter(event.event_type for event in events if event.repeats_attempt) == {
+        EventType.CONNECTION_CLOSED_PREAUTH: 4,
+        EventType.INVALID_USER: 4,
+    }
+
+
+def test_parse_lines_reads_repeated_message_fixture() -> None:
+    """The same guesses as in the password fixture, logged by rsyslog with
+    "$RepeatedMsgReduction on" as Ubuntu ships it, in its default RFC 3339
+    format. Guesses that one connection makes in a row are written once and
+    then as "message repeated N times", which counts as N guesses.
+    """
+    with open(DATA_DIR / "openssh_repeated_auth.log", encoding="utf-8") as handle:
+        raw_lines = handle.readlines()
+
+    events, lines_read, lines_unparsed = parse_lines(raw_lines)
+
+    assert lines_read == len(raw_lines) == 58
+    assert lines_unparsed == lines_read - len(events) == 34
+    assert [(event.source_ip, event.times) for event in events if event.times > 1] == [
+        ("203.0.113.50", 2),
+        ("203.0.113.75", 5),
+    ]
+    assert _failed_attempts_by_ip(events) == {
+        "203.0.113.50": 6,
+        "198.51.100.61": 6,
+        "192.0.2.24": 1,
+        "203.0.113.75": 6,
+    }
 
 
 def test_username_cannot_supply_the_source_address() -> None:
@@ -752,6 +820,27 @@ def test_parsed_event_equals_one_built_without_a_method() -> None:
     assert built in {parsed}
 
 
+def test_lines_keep_their_host_and_process_id() -> None:
+    """The host and the process id a line was logged under are kept, in both
+    timestamp styles, and a line that gives no process id has none.
+    """
+    syslog = parse_line(
+        "Jan 12 03:14:02 bastion sshd-session[5120]: Failed password for root from 203.0.113.44 port 51234 ssh2",
+        default_year=2026,
+    )
+    rfc = parse_line(
+        "2026-01-12T03:14:02.104511+00:00 gateway sshd[87]: Invalid user admin from 203.0.113.44 port 51236",
+    )
+    bare = parse_line(
+        "Jan 12 03:14:02 host sshd: Failed password for root from 203.0.113.44 port 51238 ssh2",
+        default_year=2026,
+    )
+    assert syslog is not None and rfc is not None and bare is not None
+    assert (syslog.host, syslog.pid) == ("bastion", 5120)
+    assert (rfc.host, rfc.pid) == ("gateway", 87)
+    assert (bare.host, bare.pid) == ("host", None)
+
+
 def test_a_port_or_process_id_out_of_range_leaves_the_line_unparsed() -> None:
     """No TCP connection has a port above 65535 and no system a process id of
     more than ten digits. A forged line with one is unparsed, however long the
@@ -775,7 +864,7 @@ def test_a_port_or_process_id_out_of_range_leaves_the_line_unparsed() -> None:
 
     pid_line = "Jan 12 03:14:02 host sshd[{}]: Failed password for root from 203.0.113.44 port 51234 ssh2"
     event = parse_line(pid_line.format("4194304"), default_year=2026)
-    assert event is not None
+    assert event is not None and event.pid == 4194304
     for pid in ("12345678901", "9" * 5000):
         assert parse_line(pid_line.format(pid), default_year=2026) is None, pid[:12]
 
@@ -784,3 +873,208 @@ def test_a_port_or_process_id_out_of_range_leaves_the_line_unparsed() -> None:
         default_year=2026,
     )
     assert (len(events), lines_read, lines_unparsed) == (1, 3, 2)
+
+
+def _repeats(lines: list[str]) -> list[tuple[EventType, bool]]:
+    """Parse lines as one log and return each event's type and whether it
+    repeats an attempt another line counts.
+    """
+    events, _, _ = parse_lines(lines, default_year=2026)
+    return [(event.event_type, event.repeats_attempt) for event in events]
+
+
+def test_lines_around_a_failed_guess_repeat_it() -> None:
+    """sshd logs "Invalid user" before the failed password for an account
+    that does not exist, and a closed connection after the guesses for one
+    that does. Within the connection, those lines repeat the guesses.
+    """
+    assert _repeats(
+        [
+            "Jan 12 03:14:02 host sshd[2211]: Invalid user admin from 203.0.113.44 port 51234",
+            "Jan 12 03:14:04 host sshd[2211]: Failed password for invalid user admin from 203.0.113.44 port 51234 ssh2",
+            "Jan 12 03:14:05 host sshd[2212]: Failed password for root from 203.0.113.44 port 51236 ssh2",
+            "Jan 12 03:14:07 host sshd[2212]: Failed password for root from 203.0.113.44 port 51236 ssh2",
+            "Jan 12 03:14:08 host sshd[2212]: Connection closed by authenticating user root 203.0.113.44 port 51236 [preauth]",
+        ]
+    ) == [
+        (EventType.INVALID_USER, True),
+        (EventType.FAILED_PASSWORD, False),
+        (EventType.FAILED_PASSWORD, False),
+        (EventType.FAILED_PASSWORD, False),
+        (EventType.CONNECTION_CLOSED_PREAUTH, True),
+    ]
+
+
+def test_a_connection_without_a_failed_attempt_still_counts_once() -> None:
+    """A connection that logged no failed attempt, such as one closed after
+    keyboard-interactive guesses that sshd logs only at LogLevel VERBOSE, or
+    a try at an account that does not exist with a key, counts once.
+    """
+    events, _, _ = parse_lines(
+        [
+            "2026-11-30T09:06:32+00:00 gateway sshd[1869]: error: PAM: Authentication failure for deploy from 203.0.113.100",
+            "2026-11-30T09:06:32+00:00 gateway sshd[1869]: Connection closed by authenticating user deploy 203.0.113.100 port 49975 [preauth]",
+            "2026-11-30T09:06:35+00:00 gateway sshd[1895]: Invalid user nouser from 203.0.113.100 port 54105",
+            "2026-11-30T09:06:35+00:00 gateway sshd[1895]: Failed publickey for invalid user nouser from 203.0.113.100 port 54105 ssh2: ED25519 SHA256:x",
+        ]
+    )
+    assert [(event.event_type, event.failed_attempts) for event in events] == [
+        (EventType.CONNECTION_CLOSED_PREAUTH, 1),
+        (EventType.INVALID_USER, 1),
+    ]
+
+
+def test_only_lines_of_the_same_connection_repeat_a_guess() -> None:
+    """A line repeats a guess only when the host, the process id, the source
+    address and port and the username all match the failed attempt. Lines
+    that give no process id are never joined.
+    """
+    failed = "Jan 12 03:14:04 {host} sshd[{pid}]: Failed password for invalid user {user} from {ip} port {port} ssh2"
+    invalid = "Jan 12 03:14:02 host sshd[2211]: Invalid user admin from 203.0.113.44 port 51234"
+    same = {"host": "host", "pid": "2211", "user": "admin", "ip": "203.0.113.44", "port": "51234"}
+    assert _repeats([invalid, failed.format(**same)])[0] == (EventType.INVALID_USER, True)
+    for key, other in (
+        ("host", "otherhost"),
+        ("pid", "2299"),
+        ("user", "oracle"),
+        ("ip", "203.0.113.45"),
+        ("port", "51235"),
+    ):
+        assert _repeats([invalid, failed.format(**{**same, key: other})])[0] == (EventType.INVALID_USER, False), key
+
+    no_pid = [
+        "Jan 12 03:14:02 host sshd: Invalid user admin from 203.0.113.44 port 51234",
+        "Jan 12 03:14:04 host sshd: Failed password for invalid user admin from 203.0.113.44 port 51234 ssh2",
+    ]
+    assert _repeats(no_pid) == [(EventType.INVALID_USER, False), (EventType.FAILED_PASSWORD, False)]
+
+
+def test_a_failed_attempt_on_either_side_of_a_year_boundary_is_found() -> None:
+    """Repeats are found once every line is dated, also across a new year
+    and when the syslog lines of a log move back a year.
+    """
+    lines = [
+        "Dec 31 23:59:59 host sshd[2211]: Invalid user admin from 203.0.113.44 port 51234",
+        "Jan  1 00:00:01 host sshd[2211]: Failed password for invalid user admin from 203.0.113.44 port 51234 ssh2",
+    ]
+    for kwargs in ({"default_year": 2025}, {"now": datetime(2026, 1, 1, 0, 5)}, {"now": datetime(2026, 12, 31, 12, 0)}):
+        events, _, _ = parse_lines(lines, **kwargs)
+        assert [event.repeats_attempt for event in events] == [True, False], kwargs
+        assert events[1].timestamp - events[0].timestamp == timedelta(seconds=2), kwargs
+
+
+def test_a_message_repeated_line_stands_for_the_lines_it_replaces() -> None:
+    """rsyslog writes "message repeated N times: [ <message>]" in place of N
+    copies of the line before it. Such a line is read as its message, N
+    times over. A count of 0 or above 9999, which no connection reaches, a
+    message that is not read anyway, and a line from another program stay
+    unparsed.
+    """
+    line = (
+        "Dec  5 09:49:25 web01 sshd[3223]: message repeated 2 times: "
+        "[ Failed password for deploy from 203.0.113.50 port 55065 ssh2]"
+    )
+    event = parse_line(line, default_year=2026)
+    assert event is not None
+    assert (event.event_type, event.method, event.username, event.port) == (
+        EventType.FAILED_PASSWORD,
+        "password",
+        "deploy",
+        55065,
+    )
+    assert (event.times, event.failed_attempts, event.pid, event.raw_line) == (2, 2, 3223, line)
+
+    no_space = "Dec  5 09:49:25 web01 sshd[3223]: message repeated 3 times: [Invalid user admin from 203.0.113.50 port 55065]"
+    event = parse_line(no_space, default_year=2026)
+    assert event is not None and (event.event_type, event.times) == (EventType.INVALID_USER, 3)
+    most = line.replace("repeated 2 times", "repeated 9999 times")
+    event = parse_line(most, default_year=2026)
+    assert event is not None and event.failed_attempts == 9999
+
+    for unread in (
+        "message repeated 0 times: [ Failed password for deploy from 203.0.113.50 port 55065 ssh2]",
+        "message repeated 10000 times: [ Failed password for deploy from 203.0.113.50 port 55065 ssh2]",
+        "message repeated 999999999 times: [ Failed password for deploy from 203.0.113.50 port 55065 ssh2]",
+        "message repeated 2 times: [ pam_unix(sshd:auth): check pass; user unknown]",
+        "message repeated 2 times: [ Failed password for deploy from 203.0.113.50 port 55065 ssh2",
+    ):
+        assert parse_line(f"Dec  5 09:49:25 web01 sshd[3223]: {unread}", default_year=2026) is None, unread
+    other = "Dec  5 09:49:25 web01 cron[77]: message repeated 2 times: [ Failed password for deploy from 203.0.113.50 port 55065 ssh2]"
+    assert parse_line(other, default_year=2026) is None
+
+
+def test_lines_more_than_ten_minutes_apart_are_other_connections() -> None:
+    """sshd gives a connection two minutes to log in by default, so a line
+    that repeats a guess lies close to it. A process id, source port and
+    username that come back later belong to another connection, whichever
+    order the lines are in.
+    """
+    lines = [
+        "Jan 12 03:00:00 host sshd[4242]: Invalid user git from 203.0.113.44 port 40000",
+        "Jan 12 03:00:02 host sshd[4242]: Failed password for invalid user git from 203.0.113.44 port 40000 ssh2",
+        "Jan 12 03:09:59 host sshd[4242]: Invalid user git from 203.0.113.44 port 40000",
+        "Jan 12 03:10:03 host sshd[4242]: Invalid user git from 203.0.113.44 port 40000",
+    ]
+    expected = [
+        (EventType.INVALID_USER, True),
+        (EventType.FAILED_PASSWORD, False),
+        (EventType.INVALID_USER, True),
+        (EventType.INVALID_USER, False),
+    ]
+    assert _repeats(lines) == expected
+    assert _repeats(lines[::-1]) == expected[::-1]
+
+
+def test_dating_a_log_again_keeps_its_connections() -> None:
+    """A log without years that runs on for more than a year is dated again
+    a year earlier. Its events keep their host and process id, and a line
+    that repeats a guess still does.
+    """
+    lines = [
+        "Jul  1 10:00:00 host sshd[100]: Invalid user admin from 203.0.113.44 port 40000",
+        "Jul  1 10:00:02 host sshd[100]: Failed password for invalid user admin from 203.0.113.44 port 40000 ssh2",
+        "Oct  1 10:00:00 host sshd[200]: Failed password for root from 203.0.113.44 port 40001 ssh2",
+        "Jan  1 10:00:00 host sshd[300]: Failed password for root from 203.0.113.44 port 40002 ssh2",
+        "Apr  1 10:00:00 host sshd[400]: Failed password for root from 203.0.113.44 port 40003 ssh2",
+        "Jul  1 10:00:00 host sshd[500]: Failed password for root from 203.0.113.44 port 40004 ssh2",
+    ]
+    events, _, _ = parse_lines(lines, now=datetime(2026, 6, 1))
+    assert [event.timestamp.year for event in events] == [2024, 2024, 2024, 2025, 2025, 2025]
+    assert [(event.host, event.pid, event.repeats_attempt) for event in events[:2]] == [
+        ("host", 100, True),
+        ("host", 100, False),
+    ]
+    assert _failed_attempts_by_ip(events) == {"203.0.113.44": 5}
+
+
+def test_joining_lines_stays_fast_when_one_connection_has_thousands() -> None:
+    """Forged lines can give one connection any number of failed attempts and
+    of lines that might repeat them. Finding the attempts next to each line
+    takes a binary search, so 12000 of each take a fraction of a second,
+    where comparing every pair took twelve.
+    """
+    attempt = "Jan 12 03:{:02d}:{:02d} host sshd[4242]: Failed password for invalid user x from 203.0.113.9 port 4000 ssh2"
+    later = "Jan 12 05:{:02d}:{:02d} host sshd[4242]: Invalid user x from 203.0.113.9 port 4000"
+    count = 12000
+    lines = [attempt.format(index // 60 % 60, index % 60) for index in range(count)]
+    lines += [later.format(index // 60 % 60, index % 60) for index in range(count)]
+
+    started = time.perf_counter()
+    events, _, _ = parse_lines(lines, default_year=2026)
+    elapsed = time.perf_counter() - started
+
+    assert sum(event.repeats_attempt for event in events) == 0
+    assert _failed_attempts_by_ip(events) == {"203.0.113.9": 2 * count}
+    assert elapsed < 3, elapsed
+
+
+def test_joining_lines_at_the_ends_of_time() -> None:
+    """A forged line can be dated in year 1 or 9999. Its connection is still
+    joined, without stepping outside the dates Python can hold.
+    """
+    for stamp in ("0001-01-01T00:00:00", "9999-12-31T23:59:59"):
+        lines = [
+            f"{stamp}+00:00 host sshd[7]: Invalid user admin from 203.0.113.44 port 51234",
+            f"{stamp}+00:00 host sshd[7]: Failed password for invalid user admin from 203.0.113.44 port 51234 ssh2",
+        ]
+        assert _repeats(lines) == [(EventType.INVALID_USER, True), (EventType.FAILED_PASSWORD, False)], stamp

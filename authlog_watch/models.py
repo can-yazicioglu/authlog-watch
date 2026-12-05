@@ -68,9 +68,22 @@ class LogEvent:
 
     ``method`` is the authentication method as OpenSSH logged it, for example
     ``password`` or ``keyboard-interactive/pam``. It is ``None`` for events
-    whose line names no method, such as ``Invalid user`` lines. It is left out
-    of equality and hashing, since ``raw_line`` already holds it, so an event
-    built from the other fields still compares equal to the parsed one.
+    whose line names no method, such as ``Invalid user`` lines. ``host`` and
+    ``pid`` are the host name and the process id the line was logged under,
+    ``pid`` being ``None`` for a line that gives none. ``times`` is how many
+    times the line says sshd logged its message: 1, or N for a line that
+    rsyslog wrote as ``message repeated N times: [ <message>]`` in place of N
+    copies of the line before it.
+
+    ``repeats_attempt`` is True for a line that only repeats a failed attempt
+    another line of the same connection already counts, such as the
+    ``Invalid user`` line logged before a failed password for that user. See
+    :func:`authlog_watch.parser.parse_lines`, which sets it.
+
+    These five fields are left out of equality and hashing, since
+    ``raw_line`` already holds the first four and the last describes the
+    lines around this one, so an event built from the other fields still
+    compares equal to the parsed one.
     """
 
     timestamp: datetime
@@ -80,11 +93,25 @@ class LogEvent:
     port: int | None
     raw_line: str
     method: str | None = field(default=None, compare=False)
+    host: str | None = field(default=None, compare=False)
+    pid: int | None = field(default=None, compare=False)
+    times: int = field(default=1, compare=False)
+    repeats_attempt: bool = field(default=False, compare=False)
 
     @property
     def is_failure(self) -> bool:
         """Return True if this event represents a failed authentication attempt."""
         return self.event_type in _FAILURE_TYPES
+
+    @property
+    def failed_attempts(self) -> int:
+        """Return how many failed attempts this event counts: ``times`` for a
+        failed attempt, and 0 for a success or for a line that repeats an
+        attempt another line counts.
+        """
+        if self.repeats_attempt or self.event_type not in _FAILURE_TYPES:
+            return 0
+        return self.times
 
     @property
     def is_success(self) -> bool:

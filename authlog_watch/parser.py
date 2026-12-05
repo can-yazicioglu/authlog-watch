@@ -11,10 +11,12 @@ line is never fatal: callers get ``None`` back instead of an exception.
 
 from __future__ import annotations
 
+import bisect
 import calendar
 import dataclasses
 import functools
 import ipaddress
+import operator
 import re
 from datetime import datetime, timedelta
 from typing import Iterable
@@ -117,6 +119,35 @@ _FIXED_PATTERNS: list[tuple[re.Pattern[str], EventType]] = [
     (_CONNECTION_CLOSED_RE, EventType.CONNECTION_CLOSED_PREAUTH),
 ]
 
+# sshd can log one failed guess on more than one line. For an account that
+# does not exist, "Invalid user" comes before the failed attempt, and for one
+# that does, a client that disconnects while authenticating adds a closed
+# connection line after its attempts. Those lines stand for an attempt of
+# their own only in a connection that logged no failed attempt, such as one
+# closed after keyboard-interactive guesses that sshd logs only at LogLevel
+# VERBOSE.
+_ATTEMPT_TYPES = frozenset({EventType.FAILED_PASSWORD, EventType.FAILED_KEYBOARD_INTERACTIVE})
+_REPEAT_TYPES = frozenset({EventType.INVALID_USER, EventType.CONNECTION_CLOSED_PREAUTH})
+
+# What the lines of one connection have in common, see parse_lines.
+_connection = operator.attrgetter("host", "pid", "source_ip", "port", "username")
+
+# sshd ends a connection that has not logged in after LoginGraceTime, two
+# minutes by default, so the lines of one connection lie close together. A
+# process id and source port that come back much later belong to another
+# connection.
+_CONNECTION_REACH = timedelta(minutes=10)
+
+# With "$RepeatedMsgReduction on", as Ubuntu ships rsyslog, a message that
+# the same process logs again word for word, with no other line between, is
+# written once and then as "message repeated N times: [ <message>]" for the
+# N copies held back. Several guesses in one connection often look like that
+# there. A connection makes at most MaxAuthTries attempts, six by default, so
+# a count above 9999 is not from a real server and leaves the line unparsed,
+# rather than letting one forged line count for millions of attempts.
+_REPEATED_PREFIX = "message repeated "
+_REPEATED_RE = re.compile(r"^message repeated (?P<times>[1-9][0-9]{0,3}) times: \[ ?(?P<message>.*)\]$")
+
 # The same date and time in two different years lie at least 365 days
 # apart. So a reading of a year-less timestamp at most this far from the
 # line before is closer to it than any reading in another year.
@@ -148,6 +179,16 @@ def _normalise_ip(value: str) -> str | None:
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         return str(address.ipv4_mapped)
     return str(address)
+
+
+@functools.lru_cache(maxsize=64)
+def _shared_host(host: str) -> str:
+    """Return the first string seen with the text of ``host``.
+
+    A log names one host or a few on every line, so the events of a large
+    log share one string per host instead of holding a copy each.
+    """
+    return host
 
 
 def _parse_rfc3339(value: str) -> datetime | None:
@@ -279,6 +320,8 @@ def parse_line(
     message and carry a valid source address and port are turned into
     events. A login through any authentication method is recognised, and a
     failed attempt only for password and keyboard-interactive authentication.
+    A ``message repeated N times`` line that rsyslog wrote in place of N
+    copies of such a line is read as that line, with ``times`` set to N.
     Anything else, including malformed or truncated lines, yields ``None``.
     ``default_year`` supplies the year for syslog
     timestamps (which omit one) when there is no ``previous`` event to infer
@@ -301,7 +344,13 @@ def parse_line(
     if match.group("proc") not in _SSHD_PROCESSES:
         return None
 
-    matched = _match_message(match.group("message"))
+    message = match.group("message")
+    times = 1
+    repeated = _REPEATED_RE.match(message) if message.startswith(_REPEATED_PREFIX) else None
+    if repeated is not None:
+        times = int(repeated.group("times"))
+        message = repeated.group("message")
+    matched = _match_message(message)
     if matched is None:
         return None
     event_type, event_match, method = matched
@@ -327,6 +376,7 @@ def parse_line(
     if timestamp is None:
         return None
 
+    pid = match.group("pid")
     return LogEvent(
         timestamp=timestamp,
         event_type=event_type,
@@ -335,6 +385,9 @@ def parse_line(
         port=port,
         raw_line=text,
         method=method,
+        host=_shared_host(match.group("host")),
+        pid=None if pid is None else int(pid),
+        times=times,
     )
 
 
@@ -354,26 +407,72 @@ def parse_lines(
     after ``now`` (default: the current time), so a December log read in
     January stays in the December before. The lines after an RFC 3339 line
     take their year from it. The lines are read once.
+
+    Each failed attempt counts once, however many lines sshd logs for it.
+    An ``Invalid user`` line or a closed connection line gets
+    ``repeats_attempt`` when its connection also logged a failed password
+    or keyboard-interactive attempt, which then stands for the guess. The
+    lines of one connection share the host, the process id, the source
+    address and port, and the username, which OpenSSH does not let a client
+    change within a connection, and lie at most ten minutes apart. A line
+    without a process id is never taken to repeat another, so it counts on
+    its own. Lines are joined wherever they are in the log, so a log in any
+    order is read the same.
     """
     if default_year is not None:
         events, lines_read, lines_unparsed, _ = _parse_from_year(lines, default_year)
-        return events, lines_read, lines_unparsed
-
-    clock = now if now is not None else datetime.now()
-    try:
-        limit = clock + _FUTURE_TOLERANCE
-    except OverflowError:
-        limit = datetime.max
-    events, lines_read, lines_unparsed, leading = _parse_from_year(lines, clock.year, limit)
-    # The first event already starts in a year that keeps it out of the
-    # future, so this only moves a log that runs on for more than a year.
-    year = events[0].timestamp.year if leading else 1
-    while year > 1 and max((events[index].timestamp for index in range(leading)), default=limit) > limit:
-        year -= 1
-        removed = _date_again(events, leading, year)
-        leading -= removed
-        lines_unparsed += removed
+    else:
+        clock = now if now is not None else datetime.now()
+        try:
+            limit = clock + _FUTURE_TOLERANCE
+        except OverflowError:
+            limit = datetime.max
+        events, lines_read, lines_unparsed, leading = _parse_from_year(lines, clock.year, limit)
+        # The first event already starts in a year that keeps it out of the
+        # future, so this only moves a log that runs on for more than a year.
+        year = events[0].timestamp.year if leading else 1
+        while year > 1 and max((events[index].timestamp for index in range(leading)), default=limit) > limit:
+            year -= 1
+            removed = _date_again(events, leading, year)
+            leading -= removed
+            lines_unparsed += removed
+    _mark_repeated_attempts(events)
     return events, lines_read, lines_unparsed
+
+
+def _mark_repeated_attempts(events: list[LogEvent]) -> None:
+    """Set ``repeats_attempt`` on the ``Invalid user`` and closed connection
+    lines of connections that logged a failed attempt.
+
+    The events are new and nothing else holds them yet, so the flag is set
+    in place. :func:`dataclasses.replace` would build a second event for
+    each such line, which costs a large log noticeable time. The times of
+    each connection's attempts are sorted, so that finding the ones next to
+    a line takes a binary search even when forged lines give one connection
+    thousands of them.
+    """
+    attempted: dict[tuple[object, ...], list[datetime]] = {}
+    candidates: list[LogEvent] = []
+    for event in events:
+        if event.pid is None:
+            continue
+        if event.event_type in _ATTEMPT_TYPES:
+            attempted.setdefault(_connection(event), []).append(event.timestamp)
+        elif event.event_type in _REPEAT_TYPES:
+            candidates.append(event)
+    for stamps in attempted.values():
+        stamps.sort()
+    for event in candidates:
+        stamps = attempted.get(_connection(event))
+        if stamps is None:
+            continue
+        # The attempts closest in time lie on either side of the insertion
+        # point. Comparing differences keeps clear of the ends of datetime.
+        index = bisect.bisect_left(stamps, event.timestamp)
+        if (index < len(stamps) and stamps[index] - event.timestamp <= _CONNECTION_REACH) or (
+            index > 0 and event.timestamp - stamps[index - 1] <= _CONNECTION_REACH
+        ):
+            object.__setattr__(event, "repeats_attempt", True)
 
 
 def _parse_from_year(

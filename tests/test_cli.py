@@ -85,7 +85,9 @@ OPENSSH_SESSION_LOG = str(Path(__file__).parent / "data" / "openssh_session_auth
 def test_main_flags_ipv6_attacker_in_sshd_session_log(capsys: pytest.CaptureFixture[str]) -> None:
     """A current OpenSSH log, written by sshd-session with an IPv6 attacker,
     yields one critical finding for that address and none for the legitimate
-    key login.
+    key login. The attacker guessed four passwords before logging in: the
+    "Invalid user" line for admin and the failed password that follows it in
+    the same connection are one guess.
     """
     exit_code = main([OPENSSH_SESSION_LOG, "--json", "--min-severity", "critical"])
     captured = capsys.readouterr()
@@ -97,7 +99,7 @@ def test_main_flags_ipv6_attacker_in_sshd_session_log(capsys: pytest.CaptureFixt
     assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
         ("success_after_failures", "2001:db8:4::17"),
     ]
-    assert payload["findings"][0]["evidence"]["prior_failures"] == 5
+    assert payload["findings"][0]["evidence"]["prior_failures"] == 4
 
 
 # The README shows this exact report. Any change to it must be deliberate.
@@ -160,6 +162,96 @@ def test_main_flags_keyboard_interactive_login_after_guessing(
         "succeeded_at": "2026-11-30T09:06:35",
         "method": "keyboard-interactive/pam",
     }
+    # Each account the spray tried was one guess, although sshd logged an
+    # "Invalid user" line and a failed attempt for the four that do not exist.
+    assert payload["findings"][2]["evidence"]["peak_count"] == 5
+
+
+PASSWORD_LOG = str(Path(__file__).parent / "data" / "openssh_password_auth.log")
+
+
+def test_main_counts_each_guess_once_in_a_password_log(capsys: pytest.CaptureFixture[str]) -> None:
+    """In a log from a real server, the lines sshd writes around a failed
+    password do not add to the count. Two attackers made six guesses each,
+    so they stay below the high volume threshold of ten, which they reached
+    when every line counted, and the login after six guesses says six.
+    """
+    exit_code = main([PASSWORD_LOG, "--json", "--year", "2026"])
+    captured = capsys.readouterr()
+    assert exit_code == 1
+
+    payload = json.loads(captured.out)
+    assert payload["events_parsed"] == 29
+    assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
+        ("success_after_failures", "203.0.113.50"),
+        ("username_spray", "198.51.100.61"),
+        ("burst", "198.51.100.61"),
+        ("burst", "203.0.113.50"),
+        ("burst", "203.0.113.75"),
+    ]
+    assert payload["findings"][0]["evidence"] == {
+        "account": "deploy",
+        "prior_failures": 6,
+        "succeeded_at": "2026-12-05T09:03:20",
+        "method": "password",
+    }
+    assert [finding["evidence"]["peak_count"] for finding in payload["findings"][2:]] == [6, 6, 6]
+
+
+def test_a_range_starting_between_the_lines_of_a_guess_counts_it_once(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A guess is dated by its failed attempt. The closed connection line
+    sshd logs a second later still repeats it when --since falls between
+    the two, so a guess made before the range is not counted inside it.
+    """
+    exit_code = main(
+        [PASSWORD_LOG, "--json", "--year", "2026", "--since", "2026-12-05T09:03:05", "--min-severity", "critical"]
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert payload["events_in_range"] == 28
+    assert payload["findings"][0]["evidence"]["prior_failures"] == 5
+
+
+def test_a_range_ending_between_the_lines_of_a_guess_leaves_it_out(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The "Invalid user" line of the first guess from 198.51.100.61 falls
+    before --until and its failed attempt after it, so the guess belongs to
+    the next range and the address has made none in this one.
+    """
+    exit_code = main([PASSWORD_LOG, "--json", "--year", "2026", "--until", "2026-12-05T09:03:21"])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert payload["events_in_range"] == 12
+    assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
+        ("success_after_failures", "203.0.113.50"),
+        ("burst", "203.0.113.50"),
+    ]
+
+
+REPEATED_LOG = str(Path(__file__).parent / "data" / "openssh_repeated_auth.log")
+
+
+def test_main_counts_guesses_that_rsyslog_wrote_once(capsys: pytest.CaptureFixture[str]) -> None:
+    """On Ubuntu, rsyslog writes guesses that one connection makes in a row
+    once, then as "message repeated N times". The guesses of the password
+    log, logged that way, give the same findings and counts.
+    """
+    exit_code = main([REPEATED_LOG, "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert payload["events_parsed"] == 24
+    assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
+        ("success_after_failures", "203.0.113.50"),
+        ("username_spray", "198.51.100.61"),
+        ("burst", "198.51.100.61"),
+        ("burst", "203.0.113.50"),
+        ("burst", "203.0.113.75"),
+    ]
+    assert payload["findings"][0]["evidence"]["prior_failures"] == 6
+    assert [finding["evidence"]["peak_count"] for finding in payload["findings"][2:]] == [6, 6, 6]
 
 
 def test_text_report_names_keyboard_interactive_method(capsys: pytest.CaptureFixture[str]) -> None:

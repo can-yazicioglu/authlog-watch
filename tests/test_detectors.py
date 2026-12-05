@@ -6,6 +6,7 @@ tests exercise detector logic independently of the parser.
 
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta
 
 from authlog_watch.detectors import (
@@ -303,6 +304,109 @@ def test_keyboard_interactive_login_resets_the_failure_run() -> None:
 def test_success_after_failures_empty_events() -> None:
     """An empty event list produces no findings."""
     assert detect_success_after_failures([], DetectorConfig()) == []
+
+
+# --- lines that repeat an attempt ---------------------------------------------
+
+
+def repeat(
+    offset_seconds: float,
+    event_type: EventType,
+    username: str = "root",
+    source_ip: str = "203.0.113.44",
+) -> LogEvent:
+    """Shorthand for a line that repeats an attempt another line counts, as
+    parse_lines marks an "Invalid user" or closed connection line.
+    """
+    return dataclasses.replace(
+        make_event(offset_seconds, event_type, username=username, source_ip=source_ip),
+        repeats_attempt=True,
+    )
+
+
+def test_lines_that_repeat_an_attempt_do_not_add_to_the_count() -> None:
+    """Five guesses at accounts that do not exist, each logged on an "Invalid
+    user" line and a failed password, are five failures for the volume and
+    burst rules and five usernames for the spray rule. Built without the
+    mark, as before it existed, the same events still count every line.
+    """
+    events: list[LogEvent] = []
+    for i in range(5):
+        events.append(repeat(i * 5, EventType.INVALID_USER, username=f"user{i}"))
+        events.append(failure(i * 5 + 1, username=f"user{i}"))
+
+    config = DetectorConfig(volume_threshold=6, window_threshold=6, spray_threshold=5)
+    assert detect_high_volume(events, config) == []
+    assert detect_burst(events, config) == []
+    spray = detect_username_spray(events, config)
+    assert len(spray) == 1
+    assert spray[0].evidence["distinct_usernames"] == 5
+
+    burst = detect_burst(events, DetectorConfig(window_threshold=5))
+    assert len(burst) == 1
+    assert burst[0].evidence["peak_count"] == 5
+    assert burst[0].first_seen == BASE_TIME + timedelta(seconds=1)
+
+    unmarked = [dataclasses.replace(event, repeats_attempt=False) for event in events]
+    volume = detect_high_volume(unmarked, DetectorConfig(volume_threshold=10))
+    assert len(volume) == 1
+    assert volume[0].evidence["failure_count"] == 10
+
+
+def test_a_repeated_line_between_failures_does_not_end_the_run() -> None:
+    """A closed connection line after each guess repeats that guess. It
+    neither adds to the run of failures before a login nor ends it.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    events: list[LogEvent] = []
+    for i in range(3):
+        events.append(failure(i * 10, username="deploy"))
+        events.append(repeat(i * 10 + 1, EventType.CONNECTION_CLOSED_PREAUTH, username="deploy"))
+    events.append(success(40, username="deploy"))
+
+    findings = detect_success_after_failures(events, config)
+    assert len(findings) == 1
+    assert findings[0].evidence["prior_failures"] == 3
+    assert findings[0].first_seen == BASE_TIME
+
+
+def test_a_line_that_stands_for_several_attempts_counts_each() -> None:
+    """A "message repeated N times" line counts as N failed attempts in every
+    rule that counts attempts, so one guess followed by a line for five more
+    is six.
+    """
+    events = [
+        failure(0, username="deploy"),
+        dataclasses.replace(failure(12, username="deploy"), times=5),
+        success(20, username="deploy"),
+    ]
+    config = DetectorConfig(volume_threshold=6, window_threshold=6, success_after_failures=6)
+
+    volume = detect_high_volume(events, config)
+    assert [finding.evidence["failure_count"] for finding in volume] == [6]
+    burst = detect_burst(events, config)
+    assert [finding.evidence["peak_count"] for finding in burst] == [6]
+    login = detect_success_after_failures(events, config)
+    assert [finding.evidence["prior_failures"] for finding in login] == [6]
+
+    assert detect_high_volume(events, DetectorConfig(volume_threshold=7)) == []
+    assert detect_burst(events, DetectorConfig(window_seconds=10, window_threshold=6)) == []
+
+
+def test_burst_drops_a_line_for_several_attempts_as_a_whole() -> None:
+    """When the window moves past a line that stands for several attempts,
+    all of them leave it.
+    """
+    events = [
+        dataclasses.replace(failure(0), times=4),
+        failure(30),
+        failure(70),
+        failure(80),
+    ]
+    findings = detect_burst(events, DetectorConfig(window_seconds=60, window_threshold=3))
+    assert len(findings) == 1
+    assert findings[0].evidence["peak_count"] == 5
+    assert findings[0].evidence["window_start"] == BASE_TIME.isoformat()
 
 
 # --- run_detectors ------------------------------------------------------------
