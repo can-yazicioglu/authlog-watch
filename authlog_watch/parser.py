@@ -25,18 +25,20 @@ _MONTH_NUMBERS: dict[str, int] = {
     abbr: index for index, abbr in enumerate(calendar.month_abbr) if abbr
 }
 
-# A traditional syslog line: "Jan 12 03:14:02 host sshd[2211]: <message>"
+# A traditional syslog line: "Jan 12 03:14:02 host sshd[2211]: <message>".
+# Process ids have at most seven digits on Linux and five on the BSDs, so
+# ten digits always fit one and a longer number is not a process id.
 _SYSLOG_LINE_RE = re.compile(
     r"^(?P<month>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+"
     r"(?P<time>\d{2}:\d{2}:\d{2})\s+"
-    r"(?P<host>\S+)\s+(?P<proc>[\w./-]+)(?:\[(?P<pid>\d+)\])?:\s*(?P<message>.*)$"
+    r"(?P<host>\S+)\s+(?P<proc>[\w./-]+)(?:\[(?P<pid>\d{1,10})\])?:\s*(?P<message>.*)$"
 )
 
 # An RFC 3339 line as written by modern rsyslog/systemd:
 # "2026-01-12T03:14:02.123456+00:00 host sshd[2211]: <message>"
 _RFC3339_LINE_RE = re.compile(
     r"^(?P<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+"
-    r"(?P<host>\S+)\s+(?P<proc>[\w./-]+)(?:\[(?P<pid>\d+)\])?:\s*(?P<message>.*)$"
+    r"(?P<host>\S+)\s+(?P<proc>[\w./-]+)(?:\[(?P<pid>\d{1,10})\])?:\s*(?P<message>.*)$"
 )
 
 _RFC3339_TS_RE = re.compile(
@@ -57,6 +59,11 @@ _SSHD_PROCESSES = frozenset({"sshd", "sshd-session", "sshd-auth"})
 # interface name (15), so a forged line cannot inject an oversized source.
 _IP_PATTERN = r"[0-9A-Fa-f:.]{2,45}(?:%[A-Za-z0-9_.-]{1,15})?"
 
+# A TCP port number has five digits at most, and parse_line checks that it
+# is no more than _MAX_PORT.
+_PORT_PATTERN = r"\d{1,5}"
+_MAX_PORT = 65535
+
 # A dotted quad that ipaddress would accept unchanged: four octets of 0-255
 # with no leading zeros. Matching it first keeps IPv4 parsing fast.
 _OCTET = r"(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])"
@@ -75,14 +82,14 @@ _RESULT_RE = re.compile(
     r"^(?P<outcome>Accepted|Failed) "
     r"(?P<method>(?P<base_method>[a-z][a-z0-9-]*)(?:/[a-z0-9_-]+)?) "
     r"for (?P<invalid>invalid user )?(?P<user>\S+) "
-    rf"from (?P<ip>{_IP_PATTERN}) port (?P<port>\d+) ssh2(?P<details>:.*)?$"
+    rf"from (?P<ip>{_IP_PATTERN}) port (?P<port>{_PORT_PATTERN}) ssh2(?P<details>:.*)?$"
 )
 _INVALID_USER_RE = re.compile(
-    rf"^Invalid user (?P<user>\S+) from (?P<ip>{_IP_PATTERN}) port (?P<port>\d+)$"
+    rf"^Invalid user (?P<user>\S+) from (?P<ip>{_IP_PATTERN}) port (?P<port>{_PORT_PATTERN})$"
 )
 _CONNECTION_CLOSED_RE = re.compile(
     r"^Connection closed by authenticating user (?P<user>\S+) "
-    rf"(?P<ip>{_IP_PATTERN}) port (?P<port>\d+) \[preauth\]$"
+    rf"(?P<ip>{_IP_PATTERN}) port (?P<port>{_PORT_PATTERN}) \[preauth\]$"
 )
 
 # The event an "Accepted" line becomes, by its method without the submethod.
@@ -269,9 +276,9 @@ def parse_line(
 
     Only lines emitted by the OpenSSH server processes (``sshd``,
     ``sshd-session`` or ``sshd-auth``) that match a recognised OpenSSH
-    message and carry a valid source address are turned into events. A
-    login through any authentication method is recognised, a failed attempt
-    only for password and keyboard-interactive authentication.
+    message and carry a valid source address and port are turned into
+    events. A login through any authentication method is recognised, and a
+    failed attempt only for password and keyboard-interactive authentication.
     Anything else, including malformed or truncated lines, yields ``None``.
     ``default_year`` supplies the year for syslog
     timestamps (which omit one) when there is no ``previous`` event to infer
@@ -302,6 +309,9 @@ def parse_line(
     source_ip = _normalise_ip(event_match.group("ip"))
     if source_ip is None:
         return None
+    port = int(event_match.group("port"))
+    if port > _MAX_PORT:
+        return None
 
     if rfc_match is not None:
         timestamp = _parse_rfc3339(rfc_match.group("ts"))
@@ -322,7 +332,7 @@ def parse_line(
         event_type=event_type,
         username=event_match.group("user"),
         source_ip=source_ip,
-        port=int(event_match.group("port")),
+        port=port,
         raw_line=text,
         method=method,
     )

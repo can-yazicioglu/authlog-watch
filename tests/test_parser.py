@@ -750,3 +750,37 @@ def test_parsed_event_equals_one_built_without_a_method() -> None:
     assert parsed == built
     assert hash(parsed) == hash(built)
     assert built in {parsed}
+
+
+def test_a_port_or_process_id_out_of_range_leaves_the_line_unparsed() -> None:
+    """No TCP connection has a port above 65535 and no system a process id of
+    more than ten digits. A forged line with one is unparsed, however long the
+    number is, rather than stopping the scan.
+    """
+    port_line = "Jan 12 03:14:02 host sshd[2211]: Failed password for root from 203.0.113.44 port {} ssh2"
+    for port in ("0", "65535"):
+        event = parse_line(port_line.format(port), default_year=2026)
+        assert event is not None and event.port == int(port), port
+    for port in ("65536", "99999", "123456", "9" * 5000):
+        assert parse_line(port_line.format(port), default_year=2026) is None, port[:10]
+
+    templates = (
+        "Jan 12 03:14:02 host sshd[2211]: Invalid user admin from 203.0.113.44 port {}",
+        "Jan 12 03:14:02 host sshd[2211]: Connection closed by authenticating user root 203.0.113.44 port {} [preauth]",
+        "2026-01-12T03:14:02+00:00 host sshd[2211]: Accepted password for root from 203.0.113.44 port {} ssh2",
+    )
+    for template in templates:
+        assert parse_line(template.format("51234"), default_year=2026) is not None, template
+        assert parse_line(template.format("9" * 5000), default_year=2026) is None, template
+
+    pid_line = "Jan 12 03:14:02 host sshd[{}]: Failed password for root from 203.0.113.44 port 51234 ssh2"
+    event = parse_line(pid_line.format("4194304"), default_year=2026)
+    assert event is not None
+    for pid in ("12345678901", "9" * 5000):
+        assert parse_line(pid_line.format(pid), default_year=2026) is None, pid[:12]
+
+    events, lines_read, lines_unparsed = parse_lines(
+        [port_line.format("9" * 5000), pid_line.format("9" * 5000), port_line.format("51234")],
+        default_year=2026,
+    )
+    assert (len(events), lines_read, lines_unparsed) == (1, 3, 2)
