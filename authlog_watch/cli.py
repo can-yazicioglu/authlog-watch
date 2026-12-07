@@ -9,6 +9,7 @@ from datetime import datetime
 
 from authlog_watch import __version__
 from authlog_watch.detectors import DetectorConfig, run_detectors
+from authlog_watch.journal import JournalError, JournalReader
 from authlog_watch.models import ScanResult, Severity
 from authlog_watch.parser import parse_lines
 from authlog_watch.report import render_json, render_text
@@ -16,6 +17,7 @@ from authlog_watch.timerange import events_in_range, parse_time
 
 _DEFAULTS = DetectorConfig()
 _SEVERITY_CHOICES = ["info", "low", "medium", "high", "critical"]
+_DEFAULT_PATH = "/var/log/auth.log"
 
 # The clock that spans such as "2h" count back from, and that the year of
 # syslog timestamps is checked against. Tests replace it.
@@ -34,8 +36,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "path",
         nargs="?",
-        default="/var/log/auth.log",
-        help='Path to the log file, or "-" to read stdin. Default: /var/log/auth.log',
+        default=None,
+        help=(
+            'Path to the log file, or "-" to read stdin. It can also hold '
+            f"journal entries from journalctl --output=json. Default: {_DEFAULT_PATH}"
+        ),
+    )
+    parser.add_argument(
+        "--journal",
+        action="store_true",
+        help=(
+            "Read the sshd entries of the systemd journal through journalctl, "
+            "instead of a log file. Needs systemd 236 or later"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -127,12 +140,15 @@ def main(argv: list[str] | None = None) -> int:
     """Run the authlog-watch CLI and return a process exit code.
 
     Exit codes: 0 when no findings meet ``--min-severity``, 1 when at least
-    one does, 2 for usage errors, a missing file, or a permission error. A
-    ``--since`` or ``--until`` value that cannot be read, or a ``--since``
-    later than ``--until``, is a usage error.
+    one does, 2 for usage errors, a missing file, a permission error, or a
+    journal that journalctl cannot read. A ``--since`` or ``--until`` value
+    that cannot be read, or a ``--since`` later than ``--until``, is a usage
+    error, and so is a path given with ``--journal``.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.journal and args.path is not None:
+        parser.error("argument --journal: not allowed with argument path")
 
     # Both bounds count back from the same moment, so "--since 2h --until 1h"
     # is exactly one hour long.
@@ -149,26 +165,43 @@ def main(argv: list[str] | None = None) -> int:
     if since is not None and until is not None and since > until:
         parser.error(f"--since {since.isoformat()} is later than --until {until.isoformat()}")
 
-    try:
-        if args.path == "-":
-            lines = sys.stdin.readlines()
-        else:
-            with open(args.path, "r", encoding="utf-8", errors="replace") as handle:
-                lines = handle.readlines()
-    except FileNotFoundError:
-        print(f"authlog-watch: error: log file not found: {args.path}", file=sys.stderr)
-        return 2
-    except PermissionError:
-        print(
-            f"authlog-watch: error: permission denied reading {args.path} "
-            "(try running with sudo)",
-            file=sys.stderr,
-        )
-        return 2
+    if args.journal:
+        journal = JournalReader(since, until)
+        try:
+            events, lines_read, lines_unparsed = parse_lines(journal, default_year=args.year, now=now)
+        except JournalError as error:
+            print(f"authlog-watch: error: {error}", file=sys.stderr)
+            return 2
+        for warning in journal.warnings.splitlines():
+            print(f"journalctl: {warning}", file=sys.stderr)
+    else:
+        path = _DEFAULT_PATH if args.path is None else args.path
+        try:
+            if path == "-":
+                lines = sys.stdin.readlines()
+            else:
+                with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                    lines = handle.readlines()
+        except FileNotFoundError:
+            # Many systems keep their logs only in the journal now, and
+            # write no auth.log at all.
+            hint = ""
+            if args.path is None:
+                hint = " (where logs are kept only in the systemd journal, use --journal)"
+            print(f"authlog-watch: error: log file not found: {path}{hint}", file=sys.stderr)
+            return 2
+        except PermissionError:
+            print(
+                f"authlog-watch: error: permission denied reading {path} "
+                "(try running with sudo)",
+                file=sys.stderr,
+            )
+            return 2
+        events, lines_read, lines_unparsed = parse_lines(lines, default_year=args.year, now=now)
 
-    events, lines_read, lines_unparsed = parse_lines(lines, default_year=args.year, now=now)
-    # Every line is parsed, even outside the range, so that syslog timestamps
-    # keep their year across a new year.
+    # Every line read is parsed, even outside the range, so that syslog
+    # timestamps keep their year across a new year and the lines of one
+    # connection are joined across the ends of the range.
     has_range = since is not None or until is not None
     judged = events_in_range(events, since, until) if has_range else events
 
