@@ -6,7 +6,9 @@ releases split it into. Everything else, including
 lines from ``sudo``, ``cron`` or ``systemd-logind``, and any line whose shape
 does not match a known OpenSSH message, is ignored. So is a failed attempt
 through a method that does not check a password, see ``_FAILED_TYPES``. A
-line is never fatal: callers get ``None`` back instead of an exception.
+line can also hold a systemd journal entry as ``journalctl --output=json``
+writes it, see :func:`_parse_journal_entry`. A line is never fatal: callers
+get ``None`` back instead of an exception.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import calendar
 import dataclasses
 import functools
 import ipaddress
+import json
 import operator
 import re
 from datetime import datetime, timedelta
@@ -147,6 +150,19 @@ _CONNECTION_REACH = timedelta(minutes=10)
 # rather than letting one forged line count for millions of attempts.
 _REPEATED_PREFIX = "message repeated "
 _REPEATED_RE = re.compile(r"^message repeated (?P<times>[1-9][0-9]{0,3}) times: \[ ?(?P<message>.*)\]$")
+
+# "journalctl --output=json" writes each journal entry as a JSON object on a
+# line of its own, see systemd.journal-fields(7). A field holds a string,
+# unless its value is too large or not printable text, or the entry has the
+# field more than once. journald keeps what sshd passes to syslog(3) in
+# SYSLOG_IDENTIFIER, SYSLOG_PID and MESSAGE, and adds the trusted fields
+# _COMM, _PID and _HOSTNAME from what it knows of the sending process.
+# Entries are dated in microseconds since the epoch, and journald takes such
+# a time as valid when it is above 0 and below 2**55, in September 3111.
+_JOURNAL_ENTRY_START = "{"
+_JOURNAL_USEC_RE = re.compile(r"[0-9]{1,17}")
+_JOURNAL_USEC_LIMIT = 1 << 55
+_JOURNAL_PID_RE = re.compile(r"[0-9]{1,10}")
 
 # The same date and time in two different years lie at least 365 days
 # apart. So a reading of a year-less timestamp at most this far from the
@@ -308,43 +324,15 @@ def _match_message(message: str) -> tuple[EventType, re.Match[str], str | None] 
     return None
 
 
-def parse_line(
-    line: str,
-    default_year: int | None = None,
-    previous: datetime | None = None,
-) -> LogEvent | None:
-    """Parse one raw auth.log line into a :class:`LogEvent`.
+def _read_message(message: str) -> tuple[EventType, str, str | None, str, int, int] | None:
+    """Read the message of an sshd line as an event.
 
-    Only lines emitted by the OpenSSH server processes (``sshd``,
-    ``sshd-session`` or ``sshd-auth``) that match a recognised OpenSSH
-    message and carry a valid source address and port are turned into
-    events. A login through any authentication method is recognised, and a
-    failed attempt only for password and keyboard-interactive authentication.
-    A ``message repeated N times`` line that rsyslog wrote in place of N
-    copies of such a line is read as that line, with ``times`` set to N.
-    Anything else, including malformed or truncated lines, yields ``None``.
-    ``default_year`` supplies the year for syslog
-    timestamps (which omit one) when there is no ``previous`` event to infer
-    it from; it defaults to the current calendar year. ``previous`` is the
-    timestamp of the last successfully parsed event and is used to resolve
-    year rollover, see :func:`_resolve_syslog_timestamp`.
+    Returns the event type, the username, the method, the source address in
+    canonical form, the port, and how many times the line says sshd logged
+    the message, which is N for a ``message repeated N times`` line. Returns
+    ``None`` when the message is no event or its address or port is not
+    valid.
     """
-    text = line.rstrip("\n")
-    if not text.strip():
-        return None
-
-    year = default_year if default_year is not None else datetime.now().year
-
-    rfc_match = _RFC3339_LINE_RE.match(text)
-    syslog_match = None if rfc_match is not None else _SYSLOG_LINE_RE.match(text)
-    match = rfc_match or syslog_match
-    if match is None:
-        return None
-
-    if match.group("proc") not in _SSHD_PROCESSES:
-        return None
-
-    message = match.group("message")
     times = 1
     repeated = _REPEATED_RE.match(message) if message.startswith(_REPEATED_PREFIX) else None
     if repeated is not None:
@@ -361,6 +349,135 @@ def parse_line(
     port = int(event_match.group("port"))
     if port > _MAX_PORT:
         return None
+    return event_type, event_match.group("user"), method, source_ip, port, times
+
+
+def _journal_time(value: object) -> datetime | None:
+    """Return the local time of a journal timestamp field, or ``None`` when
+    the field holds no time that journald takes as valid.
+    """
+    if not isinstance(value, str) or _JOURNAL_USEC_RE.fullmatch(value) is None:
+        return None
+    usec = int(value)
+    if not 0 < usec < _JOURNAL_USEC_LIMIT:
+        return None
+    seconds, microsecond = divmod(usec, 1_000_000)
+    try:
+        return datetime.fromtimestamp(seconds).replace(microsecond=microsecond)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _parse_journal_entry(text: str) -> LogEvent | None:
+    """Parse one journal entry, as ``journalctl --output=json`` writes it.
+
+    The entry is read the way ``journalctl`` shows it as a line of text. The
+    program is ``SYSLOG_IDENTIFIER``, or ``_COMM`` when the entry has no
+    identifier. The process id is ``_PID``, or ``SYSLOG_PID`` when the entry
+    has no ``_PID``, and an entry with neither has none. The time is
+    ``_SOURCE_REALTIME_TIMESTAMP``, the earliest time known for the message,
+    or ``__REALTIME_TIMESTAMP``, when journald received it, if that field is
+    missing or not valid. It is turned into local time, as journalctl shows
+    it. The host is ``_HOSTNAME``. An entry is an event when the program is
+    one of the OpenSSH server processes and ``MESSAGE`` reads as an event,
+    as on a line of text. Anything else yields ``None``, including a process
+    id that is not one, a message that is not printable text, and JSON that
+    is not an object.
+    """
+    try:
+        entry = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(entry, dict):
+        return None
+
+    program = entry["SYSLOG_IDENTIFIER"] if "SYSLOG_IDENTIFIER" in entry else entry.get("_COMM")
+    if not isinstance(program, str) or program not in _SSHD_PROCESSES:
+        return None
+    message = entry.get("MESSAGE")
+    # sshd escapes everything but printable ASCII in what it logs, so other
+    # characters, which JSON can spell out, mean the entry is not from sshd.
+    if not isinstance(message, str) or not message.isprintable():
+        return None
+    read = _read_message(message)
+    if read is None:
+        return None
+    event_type, username, method, source_ip, port, times = read
+
+    timestamp = _journal_time(entry.get("_SOURCE_REALTIME_TIMESTAMP"))
+    if timestamp is None:
+        timestamp = _journal_time(entry.get("__REALTIME_TIMESTAMP"))
+        if timestamp is None:
+            return None
+    pid = None
+    for field in ("_PID", "SYSLOG_PID"):
+        if field in entry:
+            value = entry[field]
+            if not isinstance(value, str) or _JOURNAL_PID_RE.fullmatch(value) is None:
+                return None
+            pid = int(value)
+            break
+    host = entry.get("_HOSTNAME")
+
+    return LogEvent(
+        timestamp=timestamp,
+        event_type=event_type,
+        username=username,
+        source_ip=source_ip,
+        port=port,
+        raw_line=text,
+        method=method,
+        host=_shared_host(host) if isinstance(host, str) else None,
+        pid=pid,
+        times=times,
+    )
+
+
+def parse_line(
+    line: str,
+    default_year: int | None = None,
+    previous: datetime | None = None,
+) -> LogEvent | None:
+    """Parse one raw auth.log line into a :class:`LogEvent`.
+
+    Only lines emitted by the OpenSSH server processes (``sshd``,
+    ``sshd-session`` or ``sshd-auth``) that match a recognised OpenSSH
+    message and carry a valid source address and port are turned into
+    events. A login through any authentication method is recognised, and a
+    failed attempt only for password and keyboard-interactive authentication.
+    A ``message repeated N times`` line that rsyslog wrote in place of N
+    copies of such a line is read as that line, with ``times`` set to N.
+    A line that starts with ``{`` holds a journal entry as
+    ``journalctl --output=json`` writes it, see
+    :func:`_parse_journal_entry`.
+    Anything else, including malformed or truncated lines, yields ``None``.
+    ``default_year`` supplies the year for syslog
+    timestamps (which omit one) when there is no ``previous`` event to infer
+    it from; it defaults to the current calendar year. ``previous`` is the
+    timestamp of the last successfully parsed event and is used to resolve
+    year rollover, see :func:`_resolve_syslog_timestamp`.
+    """
+    text = line.rstrip("\n")
+    if not text.strip():
+        return None
+    if text.startswith(_JOURNAL_ENTRY_START):
+        return _parse_journal_entry(text)
+
+    year = default_year if default_year is not None else datetime.now().year
+
+    rfc_match = _RFC3339_LINE_RE.match(text)
+    syslog_match = None if rfc_match is not None else _SYSLOG_LINE_RE.match(text)
+    match = rfc_match or syslog_match
+    if match is None:
+        return None
+
+    if match.group("proc") not in _SSHD_PROCESSES:
+        return None
+
+    read = _read_message(match.group("message"))
+    if read is None:
+        return None
+    event_type, username, method, source_ip, port, times = read
 
     if rfc_match is not None:
         timestamp = _parse_rfc3339(rfc_match.group("ts"))
@@ -380,7 +497,7 @@ def parse_line(
     return LogEvent(
         timestamp=timestamp,
         event_type=event_type,
-        username=event_match.group("user"),
+        username=username,
         source_ip=source_ip,
         port=port,
         raw_line=text,
@@ -403,10 +520,11 @@ def parse_lines(
     across the whole stream.
 
     Without ``default_year``, the syslog lines before the first RFC 3339
-    line take the latest years that date none of them more than two days
-    after ``now`` (default: the current time), so a December log read in
-    January stays in the December before. The lines after an RFC 3339 line
-    take their year from it. The lines are read once.
+    line or journal entry take the latest years that date none of them more
+    than two days after ``now`` (default: the current time), so a December
+    log read in January stays in the December before. The lines after an
+    RFC 3339 line or a journal entry take their year from it. The lines are
+    read once, so they can come from an iterator such as a pipe.
 
     Each failed attempt counts once, however many lines sshd logs for it.
     An ``Invalid user`` line or a closed connection line gets
@@ -485,8 +603,8 @@ def _parse_from_year(
     With a ``limit``, the first event instead starts in the latest year, up
     to ``year``, that has its date and does not put it after ``limit``.
     Returns the events, the number of lines read and of lines not parsed,
-    and how many of the events come before the first RFC 3339 event. Those
-    are the ones whose year follows from the first one.
+    and how many of the events come before the first RFC 3339 event or
+    journal entry. Those are the ones whose year follows from the first one.
     """
     events: list[LogEvent] = []
     lines_read = 0
@@ -507,8 +625,9 @@ def _parse_from_year(
         events.append(event)
         previous = event.timestamp
         if not anchored:
-            # An RFC 3339 line starts with its year, a syslog line with a month.
-            if event.raw_line[:1].isdigit():
+            # An RFC 3339 line starts with its year and a journal entry with
+            # a brace. Both carry their year, a syslog line starts with a month.
+            if event.raw_line[:1].isdigit() or event.raw_line.startswith(_JOURNAL_ENTRY_START):
                 anchored = True
             else:
                 leading += 1

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import time
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Callable
 
 from authlog_watch.models import EventType, LogEvent
 from authlog_watch.parser import parse_line, parse_lines
@@ -1078,3 +1081,179 @@ def test_joining_lines_at_the_ends_of_time() -> None:
             f"{stamp}+00:00 host sshd[7]: Failed password for invalid user admin from 203.0.113.44 port 51234 ssh2",
         ]
         assert _repeats(lines) == [(EventType.INVALID_USER, True), (EventType.FAILED_PASSWORD, False)], stamp
+
+
+# An entry that a real OpenSSH 9.6 server logged to journald, as
+# "journalctl --output=json" writes it with the fields that --journal asks for.
+# This is line 29 of tests/data/openssh_journal.json.
+JOURNAL_ENTRY = {
+    "__SEQNUM": "40524",
+    "_BOOT_ID": "e08a48c882404b87add369bb0f8a9d54",
+    "_PID": "1631",
+    "_SOURCE_REALTIME_TIMESTAMP": "1796673652163279",
+    "SYSLOG_IDENTIFIER": "sshd",
+    "MESSAGE": "Failed password for alwtest from 127.0.0.3 port 36449 ssh2",
+    "__SEQNUM_ID": "41b43f1c3c93463e95bbbcc69d4c2dd8",
+    "_HOSTNAME": "vm",
+    "__CURSOR": "s=41b43f1c3c93463e95bbbcc69d4c2dd8;i=9e4c;b=e08a48c882404b87add369bb0f8a9d54;m=5360c584;t=66210aed0832e;x=31b2e4f25031981a",
+    "SYSLOG_PID": "1631",
+    "__REALTIME_TIMESTAMP": "1796673652163374",
+    "__MONOTONIC_TIMESTAMP": "1398850948",
+    "_COMM": "sshd",
+}
+
+
+def _journal_line(**changes: object) -> str:
+    """Return JOURNAL_ENTRY as a line of JSON, with the fields in
+    ``changes`` set, or left out where the change is ``None``. A name that
+    starts with ``u_`` stands for one that starts with an underscore.
+    """
+    entry = dict(JOURNAL_ENTRY)
+    for name, value in changes.items():
+        name = "_" + name[2:] if name.startswith("u_") else name
+        if value is None:
+            entry.pop(name, None)
+        else:
+            entry[name] = value
+    return json.dumps(entry) + "\n"
+
+
+def _without_raw_line(event: LogEvent | None) -> tuple[object, ...]:
+    assert event is not None
+    return dataclasses.astuple(dataclasses.replace(event, raw_line=""))
+
+
+def test_journal_entry_reads_like_its_line(local_zone: Callable[[str], None]) -> None:
+    """A journal entry gives the event that journalctl's line for it gives,
+    with the time of the message to the microsecond, and keeps the entry as
+    its raw line.
+    """
+    local_zone("UTC0")
+    line = _journal_line()
+    event = parse_line(line)
+    text = parse_line(
+        "2026-12-07T20:00:52.163279+00:00 vm sshd[1631]: Failed password for alwtest from 127.0.0.3 port 36449 ssh2"
+    )
+    assert event is not None
+    assert (event.timestamp, event.event_type, event.username, event.source_ip, event.port) == (
+        datetime(2026, 12, 7, 20, 0, 52, 163279),
+        EventType.FAILED_PASSWORD,
+        "alwtest",
+        "127.0.0.3",
+        36449,
+    )
+    assert (event.method, event.host, event.pid, event.times) == ("password", "vm", 1631, 1)
+    assert event.raw_line == line.rstrip("\n")
+    assert _without_raw_line(event) == _without_raw_line(text)
+
+
+def test_journal_entry_is_dated_in_local_time(local_zone: Callable[[str], None]) -> None:
+    """Journal times count from the epoch, and are read as local time like
+    the timestamps of a log file, so they compare with --since and --until.
+    """
+    local_zone("<+03>-3")
+    event = parse_line(_journal_line())
+    assert event is not None
+    assert event.timestamp == datetime(2026, 12, 7, 23, 0, 52, 163279)
+
+
+def test_journal_entry_takes_the_time_journalctl_shows(local_zone: Callable[[str], None]) -> None:
+    """Like journalctl, the time of the message counts, and the time journald
+    received the entry stands in where the entry has no valid time of the
+    message. An entry with neither is unparsed.
+    """
+    local_zone("UTC0")
+    received = datetime(2026, 12, 7, 20, 0, 52, 163374)
+    for source in ("0", "", "1796673652.163279", "+1796673652163279", str(1 << 55), 1796673652163279, None):
+        event = parse_line(_journal_line(u_SOURCE_REALTIME_TIMESTAMP=source))
+        assert event is not None and event.timestamp == received, source
+    event = parse_line(_journal_line(u_SOURCE_REALTIME_TIMESTAMP=str((1 << 55) - 1)))
+    assert event is not None and event.timestamp.year == 3111
+    for when in ("0", "x", "1" * 18, None):
+        assert parse_line(_journal_line(u_SOURCE_REALTIME_TIMESTAMP=None, __REALTIME_TIMESTAMP=when)) is None, when
+
+
+def test_journal_entry_names_its_program_and_process_as_journalctl_does() -> None:
+    """The program is SYSLOG_IDENTIFIER, or _COMM in an entry without one,
+    and the process id is _PID, or SYSLOG_PID in an entry without one. Only
+    the OpenSSH server processes count, and a process id that is not one
+    leaves the entry unparsed, as on a line of text.
+    """
+    assert parse_line(_journal_line(SYSLOG_IDENTIFIER="sshd-session")) is not None
+    assert parse_line(_journal_line(SYSLOG_IDENTIFIER=None, u_COMM="sshd-auth")) is not None
+    assert parse_line(_journal_line(SYSLOG_IDENTIFIER="logger", u_COMM="sshd")) is None
+    assert parse_line(_journal_line(SYSLOG_IDENTIFIER=None, u_COMM="logger")) is None
+    assert parse_line(_journal_line(SYSLOG_IDENTIFIER=None, u_COMM=None)) is None
+    assert parse_line(_journal_line(SYSLOG_IDENTIFIER=["sshd", "sshd"])) is None
+    assert parse_line(_journal_line(SYSLOG_IDENTIFIER="sshd-sessions")) is None
+
+    pids = []
+    for changes in ({"u_PID": "77"}, {"u_PID": None}, {"u_PID": None, "SYSLOG_PID": None}):
+        event = parse_line(_journal_line(**{"SYSLOG_PID": "88", **changes}))
+        assert event is not None
+        pids.append(event.pid)
+    assert pids == [77, 88, None]
+    for pid in ("", "abc", "12345678901", "-1", " 1631", 1631, ["1631"]):
+        assert parse_line(_journal_line(u_PID=pid)) is None, pid
+    assert parse_line(_journal_line(u_PID=None, SYSLOG_PID="0x10")) is None
+
+    event = parse_line(_journal_line(u_HOSTNAME=None))
+    assert event is not None and event.host is None
+
+
+def test_journal_entries_that_are_not_events_are_unparsed() -> None:
+    """Broken JSON, JSON that is not an object, a message journalctl could
+    not print as text and a message that is no event leave the line
+    unparsed, without an error.
+    """
+    lines = [
+        '{"MESSAGE": "Failed password for root from 203.0.113.9 port 22 ssh2"',
+        "{}",
+        '{"a": ' + "[" * 100000 + "]" * 100000 + "}",
+        _journal_line(MESSAGE=None),
+        _journal_line(MESSAGE=list(b"Failed password for root from 203.0.113.9 port 22 ssh2")),
+        _journal_line(MESSAGE="Failed password for \x1b[31mroot from 203.0.113.9 port 22 ssh2"),
+        _journal_line(MESSAGE="Failed password for \ud800 from 203.0.113.9 port 22 ssh2"),
+        _journal_line(MESSAGE="Failed password for root from 203.0.113.9 port 22 ssh2\n"),
+        _journal_line(MESSAGE="Failed publickey for root from 203.0.113.9 port 22 ssh2: ED25519 SHA256:abc"),
+        _journal_line(MESSAGE="Failed password for root from 203.0.113.999 port 22 ssh2"),
+        _journal_line(MESSAGE="Failed password for root from 203.0.113.9 port 65536 ssh2"),
+        _journal_line(MESSAGE="pam_unix(sshd:auth): authentication failure; logname= uid=0 rhost=127.0.0.3"),
+    ]
+    for line in lines:
+        assert parse_line(line) is None, line[:80]
+    events, lines_read, lines_unparsed = parse_lines(lines)
+    assert (events, lines_read, lines_unparsed) == ([], len(lines), len(lines))
+
+
+def test_journal_entries_are_never_dated_again(local_zone: Callable[[str], None]) -> None:
+    """A journal entry carries its year, so a log that starts with one is
+    not moved back for being dated after now, and the syslog lines after it
+    take their year from it.
+    """
+    local_zone("UTC0")
+    lines = [
+        _journal_line(),
+        "Dec  7 20:01:01 vm sshd[1631]: Accepted password for alwtest from 127.0.0.3 port 36449 ssh2",
+    ]
+    events, _, _ = parse_lines(lines, now=datetime(2026, 1, 1))
+    assert [event.timestamp for event in events] == [
+        datetime(2026, 12, 7, 20, 0, 52, 163279),
+        datetime(2026, 12, 7, 20, 1, 1),
+    ]
+
+
+def test_journal_export_reads_like_its_text(local_zone: Callable[[str], None]) -> None:
+    """A real OpenSSH 9.6 server logged to journald, and its entries were
+    saved twice, with journalctl --output=json and as journalctl's lines of
+    text. Both give the same events, joined into the same connections.
+    """
+    local_zone("UTC0")
+    with open(DATA_DIR / "openssh_journal.json", encoding="utf-8") as handle:
+        entries = parse_lines(handle)
+    with open(DATA_DIR / "openssh_journal_short_iso.log", encoding="utf-8") as handle:
+        text = parse_lines(handle)
+    assert entries[1:] == text[1:] == (46, 28)
+    assert [_without_raw_line(event) for event in entries[0]] == [_without_raw_line(event) for event in text[0]]
+    assert len(entries[0]) == 18
+    assert _failed_attempts_by_ip(entries[0]) == {"127.0.0.2": 6, "127.0.0.3": 4}
