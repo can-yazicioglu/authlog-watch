@@ -2,9 +2,9 @@
 
 ![CI](https://github.com/can-yazicioglu/authlog-watch/actions/workflows/ci.yml/badge.svg)
 
-A command line tool that reads a Linux SSH auth log and reports which source IPs are showing brute force behaviour.
+A command line tool that reads a Linux SSH auth log, or the systemd journal, and reports which source IPs are showing brute force behaviour.
 
-[Quick start](#quick-start) · [Detection rules](#detection-rules) · [Time ranges](#time-ranges) · [Exit codes](#exit-codes) · [Limitations](#limitations)
+[Quick start](#quick-start) · [Detection rules](#detection-rules) · [Time ranges](#time-ranges) · [Exit codes](#exit-codes) · [systemd journal](#reading-the-systemd-journal) · [Limitations](#limitations)
 
 ## Why
 
@@ -42,6 +42,10 @@ authlog-watch samples/auth.log
 
 # Read from stdin instead of a file
 cat /var/log/auth.log | authlog-watch -
+
+# Read the systemd journal, where the system writes no auth.log
+authlog-watch --journal
+authlog-watch --journal --since 1h
 
 # Emit JSON for feeding into another tool
 authlog-watch samples/auth.log --json
@@ -95,7 +99,8 @@ authlog-watch  scanned 66 lines, parsed 47 events
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `path` | `/var/log/auth.log` | Log file to scan, or `-` for stdin |
+| `path` | `/var/log/auth.log` | Log file to scan, or `-` for stdin. It can hold syslog lines and `journalctl -o json` entries |
+| `--journal` | off | Read the sshd entries of the systemd journal instead of a log file, see [Reading the systemd journal](#reading-the-systemd-journal) |
 | `--json` | off | Emit JSON instead of the text report |
 | `--min-severity` | `low` | Drop findings below this level from output and from the exit code |
 | `--volume-threshold` | `10` | Total failures from one IP to count as high volume |
@@ -136,9 +141,9 @@ In JSON output, a scan with a range adds three keys: `since` and `until`, each a
 | --- | --- |
 | `0` | No findings at or above `--min-severity` |
 | `1` | At least one finding at or above `--min-severity` |
-| `2` | Usage error, missing file, or permission denied |
+| `2` | Usage error, missing file, permission denied, or a journal that `journalctl` cannot read or does not find |
 
-Exit code 1 for a real finding makes the tool usable directly from cron, a nonzero exit is what triggers cron's own mail-on-failure behaviour, and code 2 is kept distinct so a broken cron job (wrong path, no read permission) does not get silently confused with an actual detection.
+Exit code 1 for a real finding makes the tool usable directly from cron, a nonzero exit is what triggers cron's own mail-on-failure behaviour, and code 2 is kept distinct so a broken cron job (wrong path, no read permission, no access to the journal) does not get silently confused with an actual detection.
 
 ## Log formats supported
 
@@ -152,10 +157,36 @@ On Ubuntu, rsyslog runs with `$RepeatedMsgReduction on`. A line that the same pr
 
 Source addresses can be IPv4 or IPv6. Each one is validated and reported in canonical form, so IPv6 addresses are compressed and lowercased and different spellings of the same address group as one source. An IPv4-mapped address such as `::ffff:203.0.113.5` is reported as `203.0.113.5`. A line whose address is not valid, whose port is above 65535 or whose process id has more than ten digits counts as unparsed.
 
-Two timestamp styles are recognised in the same file:
+Three kinds of line are recognised in the same file:
 
-- Traditional syslog with no year, for example `Jan 12 03:14:02`. Each line takes the year that puts it closest to the line before, so a log moves into the next year where it crosses one, while days or weeks without an sshd line leave the year as it is. Only a jump of more than half a year between two lines reads as a new year. The first line takes the `--year` value. Without one, the syslog lines before any RFC 3339 line take the latest years that date none of them more than two days after the current time, so a December log read in January stays in the December before.
+- Traditional syslog with no year, for example `Jan 12 03:14:02`. Each line takes the year that puts it closest to the line before, so a log moves into the next year where it crosses one, while days or weeks without an sshd line leave the year as it is. Only a jump of more than half a year between two lines reads as a new year. The first line takes the `--year` value. Without one, the syslog lines before any RFC 3339 line or journal entry take the latest years that date none of them more than two days after the current time, so a December log read in January stays in the December before.
 - RFC 3339 as written by modern rsyslog and systemd, for example `2026-01-12T03:14:02.123456+00:00`.
+- Journal entries as `journalctl -o json` writes them, one JSON object per line, see [Reading the systemd journal](#reading-the-systemd-journal).
+
+## Reading the systemd journal
+
+Many systems keep their logs only in the systemd journal and write no `/var/log/auth.log`. There, `--journal` reads the entries of the OpenSSH server from the system journal, and the cron job under [Usage](#usage) works with `--journal` added. It runs:
+
+```bash
+journalctl --system --output=json \
+    --output-fields=MESSAGE,SYSLOG_IDENTIFIER,_COMM,_PID,SYSLOG_PID,_HOSTNAME,_SOURCE_REALTIME_TIMESTAMP \
+    --no-pager --identifier=sshd --identifier=sshd-session --identifier=sshd-auth
+```
+
+That needs `journalctl` from systemd 236 or later, and read access to the system journal, as root or as a member of the `systemd-journal` group. When journalctl cannot be run, cannot read the journal or fails in any other way, the scan exits with code 2 and journalctl's message, rather than reporting nothing suspicious. It also exits 2 when the system journal holds no entries at all, as where journald keeps no journal, since journalctl does not report that by itself. Warnings that journalctl writes while it succeeds, such as a journal file it had to skip, are passed on to standard error.
+
+With `--since` or `--until`, journalctl reads only from ten minutes before the range to ten minutes after it, so a scan of the last hour does not read weeks of entries. The ten minutes let the lines of a connection be joined across the ends of the range, so the findings are the same as for a scan of the whole journal, and the counts of lines and events in the report cover the part that was read.
+
+A journal saved with `journalctl -o json`, which writes one entry per line, can be scanned like a log file, from a path or from stdin, so the journal of another machine can be checked too:
+
+```bash
+journalctl -o json -t sshd -t sshd-session -t sshd-auth > sshd-journal.json
+authlog-watch sshd-journal.json
+```
+
+journalctl colours even its JSON when the `SYSTEMD_COLORS` environment variable asks for it, so leave that unset when saving the journal. `--journal` turns it off for the journalctl it runs.
+
+Entries are read the way journalctl shows them as lines of text. The program is `SYSLOG_IDENTIFIER`, or `_COMM` in an entry without one, the process id is `_PID`, or `SYSLOG_PID` in an entry without one, the host is `_HOSTNAME`, and the time is `_SOURCE_REALTIME_TIMESTAMP`, or `__REALTIME_TIMESTAMP` where that is missing. A journal time is a moment in UTC and is read in the local time of the machine running the scan, as journalctl shows it, so for journal entries `--since` and `--until` are in that machine's local time. An entry whose message journalctl could not write as plain text, such as one too large for its JSON output, counts as unparsed, and so does every line of `journalctl -o json-pretty`, which spreads an entry over many lines.
 
 ## Development
 
@@ -171,7 +202,7 @@ pytest
 
 ## Design notes
 
-There are zero runtime dependencies, on purpose. This is a tool meant to be dropped onto a server that is already having a bad day, so it should not need a package install, a virtual environment, or network access to run, a copy of the standard library is enough.
+There are zero runtime dependencies, on purpose. This is a tool meant to be dropped onto a server that is already having a bad day, so it should not need a package install, a virtual environment, or network access to run, a copy of the standard library is enough. For the same reason the journal is read through `journalctl`, which every systemd machine has, rather than through a binding to systemd's library.
 
 Detection is deliberately kept separate from parsing. The parser's only job is turning lines into `LogEvent`s and telling which lines of one connection repeat a guess, it knows nothing about thresholds or severities. Each detection rule is a plain function of a list of events and a config object, so a new rule can be added without touching the parser at all.
 
@@ -187,14 +218,16 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 - The tool has no state between runs, so scanning the same log twice reports the same findings twice, nothing is remembered. Runs that each judge their own stretch of time with `--since` and `--until` avoid that.
 - Only the events inside a `--since` and `--until` range count towards a rule. A login inside the range is critical only when enough failures from its address fall inside the range too, so an attack that starts in one hourly run and succeeds in the next can be reported with fewer failures, or not at all. A wider range sees the whole attack, at the cost of judging some events twice.
 - This is a detection aid, not an intrusion prevention system, it does not block, throttle, or otherwise act on anything it finds.
-- Timestamps are compared as naive local times. RFC 3339 offsets are validated and then discarded, since detection only needs relative ordering within a single host's log. A log containing entries from multiple timezones would be ordered incorrectly.
+- Timestamps are compared as naive local times. RFC 3339 offsets are validated and then discarded, since detection only needs relative ordering within a single host's log. A log containing entries from multiple timezones would be ordered incorrectly. Journal entries carry a moment in UTC and are read in the local time of the machine running the scan.
+- Lines and journal entries count as the OpenSSH server's by the program name they carry. Any local user can log under that name, with `logger -t sshd` for example, so a forged line can add failures or logins to the report. The journal also records which user and process wrote each entry, but that is not checked yet.
 
 ## Roadmap
 
 - [ ] Correlate failures across many source IPs to catch distributed attacks
 - [ ] GeoIP enrichment for source addresses
 - [x] `--since` and `--until` flags to limit the scan to a time range
-- [ ] Read from the systemd journal directly, as an alternative to flat files
+- [x] Read from the systemd journal directly, as an alternative to flat files
+- [ ] Leave out journal entries that a process other than sshd wrote under its name
 - [ ] A state file so repeated runs only report new activity
 
 ## License
