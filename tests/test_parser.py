@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable
 
 from authlog_watch.models import EventType, LogEvent
-from authlog_watch.parser import parse_line, parse_lines
+from authlog_watch.parser import parse_line, parse_lines, parse_log
 
 DATA_DIR = Path(__file__).parent / "data"
 
@@ -1257,3 +1257,130 @@ def test_journal_export_reads_like_its_text(local_zone: Callable[[str], None]) -
     assert [_without_raw_line(event) for event in entries[0]] == [_without_raw_line(event) for event in text[0]]
     assert len(entries[0]) == 18
     assert _failed_attempts_by_ip(entries[0]) == {"127.0.0.2": 6, "127.0.0.3": 4}
+
+
+def test_journal_entry_names_the_user_that_wrote_it() -> None:
+    """_UID is the user id of the process that sent an entry. An entry that
+    root sent is an event, like an entry saved without _UID, while one that
+    another user sent under the name of sshd is none.
+    """
+    event = parse_line(_journal_line(u_UID="0"))
+    assert event is not None and event.uid == 0
+    event = parse_line(_journal_line())
+    assert event is not None and event.uid is None
+    for uid in ("1", "1000", "65534", "4294967294"):
+        assert parse_line(_journal_line(u_UID=uid)) is None, uid
+
+
+def test_journal_entry_with_a_user_id_that_is_not_one_is_unparsed() -> None:
+    """A _UID that is not a whole number of at most ten digits leaves the
+    entry unparsed, and the entry is not one that another user wrote.
+    """
+    lines = [
+        _journal_line(u_UID=uid)
+        for uid in ("", "root", "-1", " 0", "0 ", "+0", "0x0", "12345678901", 0, ["0"], ["0", "0"], {})
+    ]
+    lines.append(json.dumps({**JOURNAL_ENTRY, "_UID": None}) + "\n")
+    for line in lines:
+        assert parse_line(line) is None, line[-60:]
+    log = parse_log(lines)
+    assert (log.events, log.lines_read, log.lines_unparsed, log.untrusted) == ([], len(lines), len(lines), [])
+
+
+def test_entries_other_users_wrote_are_left_out() -> None:
+    """parse_log leaves out the entries that read as events but that a user
+    other than root wrote, counts them as unparsed, and keeps their events
+    with that user's id. A line of another user that is no event, such as
+    the disconnect that a logged in session writes as its user, is only
+    unparsed. parse_lines returns what parse_log does, without those events.
+    """
+    lines = [
+        _journal_line(u_UID="0"),
+        _journal_line(u_UID="1000", MESSAGE="Accepted password for alwtest from 127.0.0.3 port 36450 ssh2"),
+        _journal_line(u_UID="1000", MESSAGE="Disconnected from user alwtest 127.0.0.3 port 36450"),
+        _journal_line(u_UID="33", u_PID="4242"),
+        "Dec  7 20:01:01 vm sshd[1631]: Failed password for alwtest from 127.0.0.3 port 36449 ssh2",
+    ]
+    now = datetime(2026, 12, 9)
+    log = parse_log(lines, now=now)
+    assert (log.lines_read, log.lines_unparsed) == (5, 3)
+    assert [(event.uid, event.raw_line) for event in log.events] == [
+        (0, lines[0].rstrip("\n")),
+        (None, lines[4]),
+    ]
+    assert [(event.uid, event.event_type, event.pid) for event in log.untrusted] == [
+        (1000, EventType.ACCEPTED_PASSWORD, 1631),
+        (33, EventType.FAILED_PASSWORD, 4242),
+    ]
+    assert parse_lines(lines, now=now) == (log.events, 5, 3)
+
+
+def test_entries_other_users_wrote_are_left_out_in_a_given_year() -> None:
+    """With the year of the syslog lines given, as --year does, the entries
+    of other users are left out and counted the same way.
+    """
+    lines = [
+        "Dec  7 20:00:52 vm sshd[1631]: Failed password for alwtest from 127.0.0.3 port 36449 ssh2",
+        _journal_line(u_UID="1000", MESSAGE="Accepted password for alwtest from 127.0.0.3 port 36449 ssh2"),
+        _journal_line(u_UID="0"),
+    ]
+    log = parse_log(lines, default_year=2025)
+    assert (log.lines_read, log.lines_unparsed) == (3, 1)
+    assert [(event.uid, event.timestamp.year) for event in log.events] == [(None, 2025), (0, 2026)]
+    assert [(event.uid, event.event_type) for event in log.untrusted] == [(1000, EventType.ACCEPTED_PASSWORD)]
+    assert parse_lines(lines, default_year=2025) == (log.events, 3, 1)
+
+
+def test_an_entry_another_user_wrote_does_not_join_a_connection() -> None:
+    """A forged failed attempt cannot stand for the guess of a real
+    Invalid user line, so that line still counts as the attempt of its
+    connection.
+    """
+    lines = [
+        _journal_line(MESSAGE="Invalid user admin from 127.0.0.3 port 36449"),
+        _journal_line(u_UID="1000", MESSAGE="Failed password for invalid user admin from 127.0.0.3 port 36449 ssh2"),
+    ]
+    log = parse_log(lines)
+    assert [(event.event_type, event.failed_attempts) for event in log.events] == [(EventType.INVALID_USER, 1)]
+    assert len(log.untrusted) == 1
+
+
+def test_an_entry_another_user_wrote_does_not_date_the_lines_after_it(local_zone: Callable[[str], None]) -> None:
+    """The syslog lines after a forged entry take their year from the lines
+    before it, as if it were not there, however far off its date.
+    """
+    local_zone("UTC0")
+    lines = [
+        "Dec  7 20:00:52 vm sshd[1631]: Failed password for alwtest from 127.0.0.3 port 36449 ssh2",
+        _journal_line(u_UID="1000", u_SOURCE_REALTIME_TIMESTAMP=str(32503680000 * 1_000_000)),
+        "Dec  7 20:01:01 vm sshd[1631]: Accepted password for alwtest from 127.0.0.3 port 36449 ssh2",
+    ]
+    log = parse_log(lines, now=datetime(2026, 12, 9))
+    assert [event.timestamp for event in log.events] == [datetime(2026, 12, 7, 20, 0, 52), datetime(2026, 12, 7, 20, 1, 1)]
+    assert [event.timestamp.year for event in log.untrusted] == [3000]
+
+
+def test_journal_export_with_entries_other_users_wrote(local_zone: Callable[[str], None]) -> None:
+    """A real OpenSSH 9.6 server logged to journald while other users wrote
+    entries under its name with logger, systemd-cat and journald's own
+    protocol. Only the server's entries are events, all written by root.
+    The session of a logged in user wrote its disconnect lines as that
+    user, and they are no events, so of the five entries of uid 30036 only
+    the one that systemd-cat wrote is left out.
+    """
+    local_zone("UTC0")
+    with open(DATA_DIR / "openssh_journal_forged.json", encoding="utf-8") as handle:
+        raw = [json.loads(line) for line in handle]
+    with open(DATA_DIR / "openssh_journal_forged.json", encoding="utf-8") as handle:
+        log = parse_log(handle)
+    assert (log.lines_read, len(log.events), log.lines_unparsed) == (64, 19, 45)
+    assert Counter(entry["_UID"] for entry in raw) == {"0": 45, "30036": 5, "65534": 14}
+    assert {event.uid for event in log.events} == {0}
+    assert Counter(event.uid for event in log.untrusted) == {65534: 14, 30036: 1}
+    assert Counter(event.source_ip for event in log.untrusted) == {
+        "203.0.113.99": 12,
+        "127.0.0.5": 1,
+        "198.51.100.50": 1,
+        "192.0.2.66": 1,
+    }
+    assert _failed_attempts_by_ip(log.events) == {"127.0.0.2": 6, "127.0.0.5": 4}

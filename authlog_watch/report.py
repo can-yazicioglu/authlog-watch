@@ -13,10 +13,15 @@ _COLOR_BY_SEVERITY = {
     Severity.MEDIUM: "\033[33m",  # yellow
     Severity.LOW: "\033[34m",  # blue
 }
+_WARNING_COLOR = "\033[33m"  # yellow
 
 _SEVERITY_LABEL_WIDTH = 8
 _IP_COLUMN_WIDTH = 15
 _DETAIL_INDENT = " " * 12
+
+# How many of the user ids that wrote journal entries under the name of sshd
+# the text report names before it only counts the rest.
+_UID_SAMPLE_SIZE = 5
 
 
 def _format_span(seconds: float) -> str:
@@ -78,16 +83,50 @@ def _range_clause(result: ScanResult) -> str:
     return f", {count}{' and '.join(bounds)}"
 
 
+def _untrusted_warning(result: ScanResult, use_color: bool) -> str | None:
+    """Warn of the journal entries that were left out because users other
+    than root wrote them under the name of sshd, and say which user ids
+    wrote how many.
+
+    For example "warning: left out 3 sshd journal entries that uid 1000
+    wrote instead of root, possibly forged", with "warning:" in yellow when
+    ``use_color`` is set. ``None`` when no entry was left out.
+    """
+    if not result.untrusted:
+        return None
+    total = sum(result.untrusted.values())
+    entries = "1 sshd journal entry" if total == 1 else f"{total:,} sshd journal entries"
+    if len(result.untrusted) == 1:
+        writers = f"uid {next(iter(result.untrusted))}"
+    else:
+        counted = [f"{uid} ({count:,})" for uid, count in sorted(result.untrusted.items())]
+        if len(counted) > _UID_SAMPLE_SIZE:
+            counted[_UID_SAMPLE_SIZE:] = [f"{len(counted) - _UID_SAMPLE_SIZE} more"]
+        writers = f"uids {', '.join(counted[:-1])} and {counted[-1]}"
+    label = f"{_WARNING_COLOR}warning:{_RESET}" if use_color else "warning:"
+    return f"{label} left out {entries} that {writers} wrote instead of root, possibly forged"
+
+
 def render_text(result: ScanResult, use_color: bool) -> str:
-    """Render a scan result as aligned, human-readable terminal output."""
+    """Render a scan result as aligned, human-readable terminal output.
+
+    A warning under the header says how many journal entries were left out
+    because users other than root wrote them under the name of sshd. A scan
+    with such entries and no findings does not say that nothing suspicious
+    was found.
+    """
     header = (
         f"authlog-watch  scanned {_count(result.lines_read, 'line')}, "
         f"parsed {_count(result.events_parsed, 'event')}{_range_clause(result)}"
     )
+    untrusted = _untrusted_warning(result, use_color)
     if not result.findings:
-        return f"{header}, nothing suspicious found"
+        if untrusted is None:
+            return f"{header}, nothing suspicious found"
+        return f"{header}, no findings\n{untrusted}"
 
-    lines: list[str] = [header, ""]
+    lines: list[str] = [header] if untrusted is None else [header, untrusted]
+    lines.append("")
 
     # IPv4 addresses fit the fixed column. A longer IPv6 address widens it for
     # every row, so the summaries stay aligned.

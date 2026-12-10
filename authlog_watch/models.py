@@ -80,10 +80,16 @@ class LogEvent:
     ``Invalid user`` line logged before a failed password for that user. See
     :func:`authlog_watch.parser.parse_lines`, which sets it.
 
-    These five fields are left out of equality and hashing, since
-    ``raw_line`` already holds the first four and the last describes the
-    lines around this one, so an event built from the other fields still
-    compares equal to the parsed one.
+    ``uid`` is the user id of the process that wrote a journal entry, as
+    journald records it in ``_UID``. It is ``None`` for a line of text and
+    for an entry saved without that field. The parser leaves out the entries
+    that a user other than root wrote, see
+    :func:`authlog_watch.parser.parse_log`.
+
+    These six fields are left out of equality and hashing, since
+    ``raw_line`` already holds all of them but ``repeats_attempt``, which
+    describes the lines around this one, so an event built from the other
+    fields still compares equal to the parsed one.
     """
 
     timestamp: datetime
@@ -97,6 +103,7 @@ class LogEvent:
     pid: int | None = field(default=None, compare=False)
     times: int = field(default=1, compare=False)
     repeats_attempt: bool = field(default=False, compare=False)
+    uid: int | None = field(default=None, compare=False)
 
     @property
     def is_failure(self) -> bool:
@@ -145,6 +152,23 @@ class Finding:
 
 
 @dataclass
+class ParsedLog:
+    """The lines of a log as :func:`authlog_watch.parser.parse_log` read them.
+
+    ``events``, ``lines_read`` and ``lines_unparsed`` are what
+    :func:`authlog_watch.parser.parse_lines` returns. ``untrusted`` holds
+    the events of the journal entries that were left out because a user
+    other than root wrote them, each with that user's id as its ``uid``.
+    Those entries count among the unparsed lines.
+    """
+
+    events: list[LogEvent] = field(default_factory=list)
+    lines_read: int = 0
+    lines_unparsed: int = 0
+    untrusted: list[LogEvent] = field(default_factory=list)
+
+
+@dataclass
 class ScanResult:
     """The outcome of scanning an auth log: findings plus parse statistics.
 
@@ -152,6 +176,10 @@ class ScanResult:
     when the scan was limited to one, and ``events_in_range`` is how many of
     the parsed events fell inside it. All three stay ``None`` for a scan of
     the whole log.
+
+    ``untrusted`` counts the journal entries left out because a user other
+    than root wrote them, by that user's id. In a scan limited to a time
+    range it counts only the entries inside the range.
     """
 
     findings: list[Finding] = field(default_factory=list)
@@ -161,6 +189,7 @@ class ScanResult:
     since: datetime | None = None
     until: datetime | None = None
     events_in_range: int | None = None
+    untrusted: dict[int, int] = field(default_factory=dict)
 
     @property
     def has_range(self) -> bool:
@@ -177,8 +206,9 @@ class ScanResult:
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict representation of this scan result.
 
-        The range keys are added only for a scan limited to a time range, so
-        the output for a whole log keeps exactly its earlier keys.
+        The range keys are added only for a scan limited to a time range, and
+        the keys of the entries left out only when some were, so the output
+        of any other scan keeps exactly its earlier keys.
         """
         result: dict[str, Any] = {
             "findings": [finding.to_dict() for finding in self.findings],
@@ -191,4 +221,9 @@ class ScanResult:
             result["since"] = self.since.isoformat() if self.since is not None else None
             result["until"] = self.until.isoformat() if self.until is not None else None
             result["events_in_range"] = self.events_in_range
+        if self.untrusted:
+            result["entries_untrusted"] = sum(self.untrusted.values())
+            result["untrusted_writers"] = [
+                {"uid": uid, "entries": count} for uid, count in sorted(self.untrusted.items())
+            ]
         return result

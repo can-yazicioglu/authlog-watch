@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 from authlog_watch.models import Finding, ScanResult, Severity
-from authlog_watch.report import render_text
+from authlog_watch.report import render_json, render_text
 
 _SEEN = datetime(2026, 1, 12, 3, 14, 2)
 
@@ -86,3 +87,73 @@ def test_one_line_event_or_finding_is_singular() -> None:
     assert one.splitlines()[-1] == "1 finding  (1 medium)"
     none = render_text(ScanResult(), use_color=False)
     assert none == "authlog-watch  scanned 0 lines, parsed 0 events, nothing suspicious found"
+
+
+def test_entries_other_users_wrote_get_a_warning_under_the_header() -> None:
+    """A warning under the header counts the journal entries left out and
+    names the user ids that wrote them, up to five, with how many each
+    wrote. A report with such a warning and no findings does not say that
+    nothing suspicious was found.
+    """
+    cases = [
+        ({1000: 1}, "1 sshd journal entry that uid 1000"),
+        ({1000: 3}, "3 sshd journal entries that uid 1000"),
+        ({65534: 14, 33: 1}, "15 sshd journal entries that uids 33 (1) and 65534 (14)"),
+        ({33: 1200, 65534: 3}, "1,203 sshd journal entries that uids 33 (1,200) and 65534 (3)"),
+        ({uid: 1 for uid in (5, 4, 3, 2, 1)}, "5 sshd journal entries that uids 1 (1), 2 (1), 3 (1), 4 (1) and 5 (1)"),
+        (
+            {uid: 2 for uid in range(1000, 1006)},
+            "12 sshd journal entries that uids 1000 (2), 1001 (2), 1002 (2), 1003 (2), 1004 (2) and 1 more",
+        ),
+        (
+            {uid: 500 for uid in range(1000, 1007)},
+            "3,500 sshd journal entries that uids 1000 (500), 1001 (500), 1002 (500), 1003 (500), 1004 (500)"
+            " and 2 more",
+        ),
+    ]
+    for untrusted, what in cases:
+        line = f"warning: left out {what} wrote instead of root, possibly forged"
+        result = ScanResult(events_parsed=2, lines_read=3, untrusted=untrusted)
+        assert render_text(result, use_color=False).splitlines() == [
+            "authlog-watch  scanned 3 lines, parsed 2 events, no findings",
+            line,
+        ]
+        result.findings = [_finding("192.0.2.77")]
+        assert render_text(result, use_color=False).splitlines()[:4] == [
+            "authlog-watch  scanned 3 lines, parsed 2 events",
+            line,
+            "",
+            "  MEDIUM    192.0.2.77      11 failed attempts as root",
+        ]
+
+
+def test_warning_is_yellow_in_colour() -> None:
+    """In colour, the word warning is yellow and the rest of its line is
+    plain, with findings or without.
+    """
+    line = "\033[33mwarning:\033[0m left out 1 sshd journal entry that uid 1000 wrote instead of root, possibly forged"
+    result = ScanResult(events_parsed=2, lines_read=3, untrusted={1000: 1})
+    assert render_text(result, use_color=True).splitlines() == [
+        "authlog-watch  scanned 3 lines, parsed 2 events, no findings",
+        line,
+    ]
+    result.findings = [_finding("192.0.2.77")]
+    assert render_text(result, use_color=True).splitlines()[:4] == [
+        "authlog-watch  scanned 3 lines, parsed 2 events",
+        line,
+        "",
+        "  \033[33mMEDIUM  \033[0m  192.0.2.77      11 failed attempts as root",
+    ]
+
+
+def test_json_counts_entries_other_users_wrote_only_when_there_are_any() -> None:
+    """JSON output adds how many entries were left out and how many each
+    user id wrote, in ascending order of user id, and keeps its keys when
+    none were left out.
+    """
+    whole = ["findings", "events_parsed", "lines_read", "lines_unparsed", "max_severity"]
+    assert list(json.loads(render_json(ScanResult()))) == whole
+    payload = json.loads(render_json(ScanResult(untrusted={65534: 14, 33: 1})))
+    assert list(payload) == [*whole, "entries_untrusted", "untrusted_writers"]
+    assert payload["entries_untrusted"] == 15
+    assert payload["untrusted_writers"] == [{"uid": 33, "entries": 1}, {"uid": 65534, "entries": 14}]

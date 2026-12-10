@@ -5,13 +5,14 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections import Counter
 from datetime import datetime
 
 from authlog_watch import __version__
 from authlog_watch.detectors import DetectorConfig, run_detectors
 from authlog_watch.journal import JournalError, JournalReader
 from authlog_watch.models import ScanResult, Severity
-from authlog_watch.parser import parse_lines
+from authlog_watch.parser import parse_log
 from authlog_watch.report import render_json, render_text
 from authlog_watch.timerange import events_in_range, parse_time
 
@@ -168,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.journal:
         journal = JournalReader(since, until)
         try:
-            events, lines_read, lines_unparsed = parse_lines(journal, default_year=args.year, now=now)
+            log = parse_log(journal, default_year=args.year, now=now)
         except JournalError as error:
             print(f"authlog-watch: error: {error}", file=sys.stderr)
             return 2
@@ -197,13 +198,17 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        events, lines_read, lines_unparsed = parse_lines(lines, default_year=args.year, now=now)
+        log = parse_log(lines, default_year=args.year, now=now)
 
     # Every line read is parsed, even outside the range, so that syslog
     # timestamps keep their year across a new year and the lines of one
     # connection are joined across the ends of the range.
     has_range = since is not None or until is not None
-    judged = events_in_range(events, since, until) if has_range else events
+    judged = events_in_range(log.events, since, until) if has_range else log.events
+    # Journal entries that other users wrote under the name of sshd are
+    # reported for the range they fall in, like the findings, so that runs
+    # judging one hour each report every such entry once.
+    untrusted = events_in_range(log.untrusted, since, until) if has_range else log.untrusted
 
     config = DetectorConfig(
         volume_threshold=args.volume_threshold,
@@ -219,12 +224,13 @@ def main(argv: list[str] | None = None) -> int:
 
     result = ScanResult(
         findings=findings,
-        events_parsed=len(events),
-        lines_read=lines_read,
-        lines_unparsed=lines_unparsed,
+        events_parsed=len(log.events),
+        lines_read=log.lines_read,
+        lines_unparsed=log.lines_unparsed,
         since=since,
         until=until,
         events_in_range=len(judged) if has_range else None,
+        untrusted=dict(Counter(event.uid for event in untrusted if event.uid is not None)),
     )
 
     use_color = (

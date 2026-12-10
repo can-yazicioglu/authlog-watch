@@ -24,7 +24,7 @@ import re
 from datetime import datetime, timedelta
 from typing import Iterable
 
-from authlog_watch.models import EventType, LogEvent
+from authlog_watch.models import EventType, LogEvent, ParsedLog
 
 _MONTH_NUMBERS: dict[str, int] = {
     abbr: index for index, abbr in enumerate(calendar.month_abbr) if abbr
@@ -156,13 +156,32 @@ _REPEATED_RE = re.compile(r"^message repeated (?P<times>[1-9][0-9]{0,3}) times: 
 # unless its value is too large or not printable text, or the entry has the
 # field more than once. journald keeps what sshd passes to syslog(3) in
 # SYSLOG_IDENTIFIER, SYSLOG_PID and MESSAGE, and adds the trusted fields
-# _COMM, _PID and _HOSTNAME from what it knows of the sending process.
+# _COMM, _PID, _UID and _HOSTNAME from what it knows of the sending process.
 # Entries are dated in microseconds since the epoch, and journald takes such
 # a time as valid when it is above 0 and below 2**55, in September 3111.
 _JOURNAL_ENTRY_START = "{"
 _JOURNAL_USEC_RE = re.compile(r"[0-9]{1,17}")
 _JOURNAL_USEC_LIMIT = 1 << 55
 _JOURNAL_PID_RE = re.compile(r"[0-9]{1,10}")
+
+# Any local user can log under the name of sshd, with "logger -t sshd" for
+# example, but not as another user. journald takes _UID, the user id of the
+# process that sent an entry, from the credentials the kernel gives it for
+# the sender, or for output that journald reads from a stream, as for
+# systemd-cat, for the process that opened the stream. It drops any field
+# whose name starts with an underscore that a program sends itself. The
+# OpenSSH server logs as root: the listener, and the privileged monitor of
+# each connection, which also logs what the unprivileged child of the
+# connection sends it before the login, such as the lines that end in
+# "[preauth]". Only the process of a session that has logged in logs as the
+# user of the session, and what it logs, such as "Disconnected from user",
+# is no event. So an entry that reads as an event but was sent by a user
+# other than root did not come from the server. Root itself can still write
+# any entry, and so can root in a container that shares the user ids and
+# the journal of the host. A user id fits 32 bits, which take at most ten
+# digits.
+_JOURNAL_UID_RE = re.compile(r"[0-9]{1,10}")
+_ROOT_UID = 0
 
 # The same date and time in two different years lie at least 365 days
 # apart. So a reading of a year-less timestamp at most this far from the
@@ -378,11 +397,12 @@ def _parse_journal_entry(text: str) -> LogEvent | None:
     ``_SOURCE_REALTIME_TIMESTAMP``, the earliest time known for the message,
     or ``__REALTIME_TIMESTAMP``, when journald received it, if that field is
     missing or not valid. It is turned into local time, as journalctl shows
-    it. The host is ``_HOSTNAME``. An entry is an event when the program is
-    one of the OpenSSH server processes and ``MESSAGE`` reads as an event,
-    as on a line of text. Anything else yields ``None``, including a process
-    id that is not one, a message that is not printable text, and JSON that
-    is not an object.
+    it. The host is ``_HOSTNAME``, and the ``uid`` of the event is
+    ``_UID``, the user id of the process that sent the entry. An entry is an
+    event when the program is one of the OpenSSH server processes and
+    ``MESSAGE`` reads as an event, as on a line of text. Anything else
+    yields ``None``, including a process id or a user id that is not one, a
+    message that is not printable text, and JSON that is not an object.
     """
     try:
         entry = json.loads(text)
@@ -418,6 +438,12 @@ def _parse_journal_entry(text: str) -> LogEvent | None:
             pid = int(value)
             break
     host = entry.get("_HOSTNAME")
+    uid = None
+    if "_UID" in entry:
+        value = entry["_UID"]
+        if not isinstance(value, str) or _JOURNAL_UID_RE.fullmatch(value) is None:
+            return None
+        uid = int(value)
 
     return LogEvent(
         timestamp=timestamp,
@@ -430,7 +456,15 @@ def _parse_journal_entry(text: str) -> LogEvent | None:
         host=_shared_host(host) if isinstance(host, str) else None,
         pid=pid,
         times=times,
+        uid=uid,
     )
+
+
+def _untrusted(event: LogEvent) -> bool:
+    """Return True for the event of a journal entry that a user other than
+    root sent, which did not come from the OpenSSH server, see ``_ROOT_UID``.
+    """
+    return event.uid is not None and event.uid != _ROOT_UID
 
 
 def parse_line(
@@ -449,13 +483,27 @@ def parse_line(
     copies of such a line is read as that line, with ``times`` set to N.
     A line that starts with ``{`` holds a journal entry as
     ``journalctl --output=json`` writes it, see
-    :func:`_parse_journal_entry`.
+    :func:`_parse_journal_entry`. An entry that a user other than root
+    wrote, as journald records in ``_UID``, did not come from the OpenSSH
+    server and yields ``None`` too.
     Anything else, including malformed or truncated lines, yields ``None``.
     ``default_year`` supplies the year for syslog
     timestamps (which omit one) when there is no ``previous`` event to infer
     it from; it defaults to the current calendar year. ``previous`` is the
     timestamp of the last successfully parsed event and is used to resolve
     year rollover, see :func:`_resolve_syslog_timestamp`.
+    """
+    event = _parse_line(line, default_year, previous)
+    return None if event is None or _untrusted(event) else event
+
+
+def _parse_line(
+    line: str,
+    default_year: int | None,
+    previous: datetime | None,
+) -> LogEvent | None:
+    """Parse one line as :func:`parse_line` does, but keep the event of a
+    journal entry that a user other than root wrote.
     """
     text = line.rstrip("\n")
     if not text.strip():
@@ -515,6 +563,9 @@ def parse_lines(
 ) -> tuple[list[LogEvent], int, int]:
     """Parse many lines, returning ``(events, lines_read, lines_unparsed)``.
 
+    :func:`parse_log` reads them the same way, and also returns the journal
+    entries it left out because a user other than root wrote them.
+
     The previous event's timestamp is threaded through each call to
     :func:`parse_line` so that syslog-format year rollover can be detected
     across the whole stream.
@@ -537,15 +588,33 @@ def parse_lines(
     its own. Lines are joined wherever they are in the log, so a log in any
     order is read the same.
     """
+    log = parse_log(lines, default_year=default_year, now=now)
+    return log.events, log.lines_read, log.lines_unparsed
+
+
+def parse_log(
+    lines: Iterable[str],
+    default_year: int | None = None,
+    now: datetime | None = None,
+) -> ParsedLog:
+    """Parse many lines as :func:`parse_lines` does, and return what it
+    returns as a :class:`~authlog_watch.models.ParsedLog`.
+
+    A journal entry that reads as an event but was written by a user other
+    than root, as journald records in ``_UID``, did not come from the
+    OpenSSH server. Such an entry is left out of the events and counts as
+    unparsed, so that a forged entry cannot add a failure or a login. Its
+    event, with that user id as its ``uid``, goes to ``untrusted`` instead.
+    """
     if default_year is not None:
-        events, lines_read, lines_unparsed, _ = _parse_from_year(lines, default_year)
+        events, lines_read, lines_unparsed, _, untrusted = _parse_from_year(lines, default_year)
     else:
         clock = now if now is not None else datetime.now()
         try:
             limit = clock + _FUTURE_TOLERANCE
         except OverflowError:
             limit = datetime.max
-        events, lines_read, lines_unparsed, leading = _parse_from_year(lines, clock.year, limit)
+        events, lines_read, lines_unparsed, leading, untrusted = _parse_from_year(lines, clock.year, limit)
         # The first event already starts in a year that keeps it out of the
         # future, so this only moves a log that runs on for more than a year.
         year = events[0].timestamp.year if leading else 1
@@ -555,7 +624,7 @@ def parse_lines(
             leading -= removed
             lines_unparsed += removed
     _mark_repeated_attempts(events)
-    return events, lines_read, lines_unparsed
+    return ParsedLog(events, lines_read, lines_unparsed, untrusted)
 
 
 def _mark_repeated_attempts(events: list[LogEvent]) -> None:
@@ -597,16 +666,19 @@ def _parse_from_year(
     lines: Iterable[str],
     year: int,
     limit: datetime | None = None,
-) -> tuple[list[LogEvent], int, int, int]:
+) -> tuple[list[LogEvent], int, int, int, list[LogEvent]]:
     """Parse lines with syslog timestamps starting in ``year``.
 
     With a ``limit``, the first event instead starts in the latest year, up
     to ``year``, that has its date and does not put it after ``limit``.
     Returns the events, the number of lines read and of lines not parsed,
-    and how many of the events come before the first RFC 3339 event or
-    journal entry. Those are the ones whose year follows from the first one.
+    how many of the events come before the first RFC 3339 event or journal
+    entry, and the events of the journal entries left out because a user
+    other than root wrote them. The leading events are the ones whose year
+    follows from the first one.
     """
     events: list[LogEvent] = []
+    untrusted: list[LogEvent] = []
     lines_read = 0
     lines_unparsed = 0
     leading = 0
@@ -618,9 +690,13 @@ def _parse_from_year(
         lines_read += 1
         if previous is None and limit is not None:
             year = _first_year(line, first_year, limit)
-        event = parse_line(line, default_year=year, previous=previous)
+        event = _parse_line(line, default_year=year, previous=previous)
         if event is None:
             lines_unparsed += 1
+            continue
+        if _untrusted(event):
+            lines_unparsed += 1
+            untrusted.append(event)
             continue
         events.append(event)
         previous = event.timestamp
@@ -632,7 +708,7 @@ def _parse_from_year(
             else:
                 leading += 1
 
-    return events, lines_read, lines_unparsed, leading
+    return events, lines_read, lines_unparsed, leading, untrusted
 
 
 def _first_year(line: str, year: int, limit: datetime) -> int:

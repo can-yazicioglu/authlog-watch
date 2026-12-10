@@ -4,6 +4,7 @@ from authlog_watch.models import (
     EventType,
     Finding,
     LogEvent,
+    ParsedLog,
     ScanResult,
     Severity,
 )
@@ -15,11 +16,12 @@ __all__ = [
     "EventType",
     "Finding",
     "LogEvent",
+    "ParsedLog",
     "ScanResult",
     "Severity",
 ]
 
-from authlog_watch.parser import parse_line, parse_lines  # noqa: E402
+from authlog_watch.parser import parse_line, parse_lines, parse_log  # noqa: E402
 from authlog_watch.detectors import (  # noqa: E402
     ALL_DETECTORS,
     DetectorConfig,
@@ -31,6 +33,7 @@ from authlog_watch.cli import main  # noqa: E402
 __all__ += [
     "parse_line",
     "parse_lines",
+    "parse_log",
     "ALL_DETECTORS",
     "DetectorConfig",
     "run_detectors",

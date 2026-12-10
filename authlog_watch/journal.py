@@ -24,13 +24,15 @@ IDENTIFIERS = ("sshd", "sshd-session", "sshd-auth")
 # The fields the parser reads. journalctl adds a few of its own, among them
 # __REALTIME_TIMESTAMP, the time journald received the entry, and leaves
 # the others out, which cuts its output to a fraction. journalctl takes
-# --output-fields since systemd 236.
+# --output-fields since systemd 236. _UID tells the entries that the OpenSSH
+# server wrote from those that another user wrote under its name.
 FIELDS = (
     "MESSAGE",
     "SYSLOG_IDENTIFIER",
     "_COMM",
     "_PID",
     "SYSLOG_PID",
+    "_UID",
     "_HOSTNAME",
     "_SOURCE_REALTIME_TIMESTAMP",
 )
