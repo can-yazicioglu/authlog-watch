@@ -133,7 +133,7 @@ The report header says how many events fell inside the range:
 authlog-watch  scanned 66 lines, parsed 47 events, 20 since 2026-01-12T03:15:00
 ```
 
-In JSON output, a scan with a range adds three keys: `since` and `until`, each a time such as `"2026-01-12T03:15:00"` or `null` for an open end, and `events_in_range`. A scan of the whole log keeps exactly the keys it had before.
+In JSON output, a scan with a range adds three keys: `since` and `until`, each a time such as `"2026-01-12T03:15:00"` or `null` for an open end, and `events_in_range`. A scan of the whole log adds none of them.
 
 ## Exit codes
 
@@ -169,7 +169,7 @@ Many systems keep their logs only in the systemd journal and write no `/var/log/
 
 ```bash
 journalctl --system --output=json \
-    --output-fields=MESSAGE,SYSLOG_IDENTIFIER,_COMM,_PID,SYSLOG_PID,_HOSTNAME,_SOURCE_REALTIME_TIMESTAMP \
+    --output-fields=MESSAGE,SYSLOG_IDENTIFIER,_COMM,_PID,SYSLOG_PID,_UID,_HOSTNAME,_SOURCE_REALTIME_TIMESTAMP \
     --no-pager --identifier=sshd --identifier=sshd-session --identifier=sshd-auth
 ```
 
@@ -187,6 +187,27 @@ authlog-watch sshd-journal.json
 journalctl colours even its JSON when the `SYSTEMD_COLORS` environment variable asks for it, so leave that unset when saving the journal. `--journal` turns it off for the journalctl it runs.
 
 Entries are read the way journalctl shows them as lines of text. The program is `SYSLOG_IDENTIFIER`, or `_COMM` in an entry without one, the process id is `_PID`, or `SYSLOG_PID` in an entry without one, the host is `_HOSTNAME`, and the time is `_SOURCE_REALTIME_TIMESTAMP`, or `__REALTIME_TIMESTAMP` where that is missing. A journal time is a moment in UTC and is read in the local time of the machine running the scan, as journalctl shows it, so for journal entries `--since` and `--until` are in that machine's local time. An entry whose message journalctl could not write as plain text, such as one too large for its JSON output, counts as unparsed, and so does every line of `journalctl -o json-pretty`, which spreads an entry over many lines.
+
+### Entries that other users wrote
+
+Any local user can write an entry under the name of sshd, with `logger -t sshd` for example. journald records the user id of the process that sent each entry as `_UID`, from what the kernel tells it about the sender, and drops such a field when a program sends one itself. For output that journald reads from a stream, as for `systemd-cat`, `_UID` is the user of the process that opened the stream. The OpenSSH server logs as root, so an entry that reads as a failure or a login but was written by another user did not come from it, and is left out. A forged entry can then neither add failures and logins to the report nor end a run of failures with a login that never happened. A warning under the header says how many entries were left out, and how many of them each user id wrote:
+
+```
+authlog-watch  scanned 64 lines, parsed 19 events
+warning: left out 15 sshd journal entries that uids 30036 (1) and 65534 (14) wrote instead of root, possibly forged
+```
+
+A report with such a warning and no findings ends its header with `no findings` instead of `nothing suspicious found`. In JSON output, `entries_untrusted` counts the entries left out, and `untrusted_writers` lists each user id with how many entries it wrote, such as `{"uid": 65534, "entries": 14}`, in ascending order of user id. Both keys appear only when an entry was left out. With `--since` or `--until`, only the entries inside the range count, so runs that each judge their own stretch of time report each of them once. Left out entries count as unparsed and leave the exit code as the findings make it, so the cron job under [Usage](#usage) mails a warning only along with a critical finding. To mail every warning as well, change the `if` line of that job to:
+
+```bash
+if [ $? -eq 1 ] || grep -q '^warning: ' /tmp/authlog-watch.out; then
+```
+
+To look at the entries, ask journalctl for those of one of the user ids, for example `journalctl _UID=65534 -t sshd -t sshd-session -t sshd-auth`.
+
+The process of a session that has logged in writes as the user of the session, but what it logs, such as `Disconnected from user`, is no failure or login, so it is not counted. An sshd that a user starts for themselves runs as that user, so its entries are left out too. Entries that root writes are always read, since root can change the journal in any case. That includes root in a container that writes to the journal of the host without a user namespace of its own, as it is root on the host too. Entries saved without `_UID`, such as with `--output-fields` that leave it out, are read as before.
+
+Where journald keeps the journal on disk, in `/var/log/journal`, it puts the entries of each regular user in a journal file of that user, while `--journal` reads the system journal, as `journalctl --system` does. What such a user writes under the name of sshd then cannot change the report, but is not counted in it either. Root sees those entries too with `journalctl -t sshd -t sshd-session -t sshd-auth`, without `--system`.
 
 ## Development
 
@@ -219,7 +240,7 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 - Only the events inside a `--since` and `--until` range count towards a rule. A login inside the range is critical only when enough failures from its address fall inside the range too, so an attack that starts in one hourly run and succeeds in the next can be reported with fewer failures, or not at all. A wider range sees the whole attack, at the cost of judging some events twice.
 - This is a detection aid, not an intrusion prevention system, it does not block, throttle, or otherwise act on anything it finds.
 - Timestamps are compared as naive local times. RFC 3339 offsets are validated and then discarded, since detection only needs relative ordering within a single host's log. A log containing entries from multiple timezones would be ordered incorrectly. Journal entries carry a moment in UTC and are read in the local time of the machine running the scan.
-- Lines and journal entries count as the OpenSSH server's by the program name they carry. Any local user can log under that name, with `logger -t sshd` for example, so a forged line can add failures or logins to the report. The journal also records which user and process wrote each entry, but that is not checked yet.
+- Lines of text, from a log file or from the text output of journalctl, count as the OpenSSH server's by the program name they carry, since they do not say which user wrote them. Any local user can log under that name, with `logger -t sshd` for example, so a forged line can add failures or logins to the report, or end a run of failures with a login that never happened. Journal entries that `--journal` reads, or that journalctl saved as JSON with `_UID`, are checked for the user that wrote them, see [Entries that other users wrote](#entries-that-other-users-wrote).
 
 ## Roadmap
 
@@ -227,7 +248,7 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 - [ ] GeoIP enrichment for source addresses
 - [x] `--since` and `--until` flags to limit the scan to a time range
 - [x] Read from the systemd journal directly, as an alternative to flat files
-- [ ] Leave out journal entries that a process other than sshd wrote under its name
+- [x] Leave out journal entries that a user other than root wrote under the name of sshd
 - [ ] A state file so repeated runs only report new activity
 
 ## License
