@@ -108,7 +108,7 @@ authlog-watch  scanned 66 lines, parsed 47 events
 | `--window-threshold` | `5` | Failures inside the window to count as a burst |
 | `--spray-threshold` | `5` | Distinct usernames from one IP to count as spraying |
 | `--success-after-failures` | `3` | Failures before a success to flag it as critical |
-| `--since` | start of the log | Judge only events at or after this time, see [Time ranges](#time-ranges) |
+| `--since` | start of the log | Judge only events at or after this time, though the failures before it count towards a login after it, see [Time ranges](#time-ranges) |
 | `--until` | end of the log | Judge only events before this time |
 | `--year` | current year or earlier | Year to assume for syslog timestamps that omit one, see [Log formats supported](#log-formats-supported) |
 | `--no-color` | off | Disable ANSI colour, also respects the `NO_COLOR` environment variable |
@@ -135,6 +135,27 @@ authlog-watch  scanned 66 lines, parsed 47 events, 20 since 2026-01-12T03:15:00
 
 In JSON output, a scan with a range adds three keys: `since` and `until`, each a time such as `"2026-01-12T03:15:00"` or `null` for an open end, and `events_in_range`. A scan of the whole log adds none of them.
 
+### Failures before the range
+
+A login inside the range is judged with the failed attempts from its address before the range as well, back to the last login from that address, as in a scan of the whole log. So an attack that starts in one run of the hourly cron job under [Usage](#usage) and logs in during the next is reported in full by the run whose range holds the login. A login before the range ends the run of failures before it and is left to the run whose range holds it, so runs whose ranges meet report each login once. The other rules judge only the events inside the range. A log file is read whole, so its failures count however long before the range they were, while `--journal` reads back only to the same time on the day before, see [Reading the systemd journal](#reading-the-systemd-journal).
+
+Such a finding says how many of its failures came before the range. In the sample log, 198.51.100.23 guesses the password of `deploy` six times from 03:20:00 and logs in at 03:22:30, so a scan from 03:21 counts three of the guesses from before it:
+
+```bash
+authlog-watch samples/auth.log --year 2026 --since 2026-01-12T03:21 --min-severity critical
+```
+
+```
+authlog-watch  scanned 66 lines, parsed 47 events, 15 since 2026-01-12T03:21:00
+
+  CRITICAL  198.51.100.23   successful login as deploy after 6 failed attempts
+            method=password  succeeded=2026-01-12T03:22:30  prior_failures=6  before_range=3
+
+1 finding  (1 critical)
+```
+
+In JSON output, the evidence of such a finding adds `failures_before_range`, which appears only when some of the failures came before the range. The `first_seen` of a login finding is the time of the first failure that counts towards it, here `"2026-01-12T03:20:00"`, so it can lie before the range, or the time of the login where no failure counts, as with `--success-after-failures 0`.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -143,7 +164,7 @@ In JSON output, a scan with a range adds three keys: `since` and `until`, each a
 | `1` | At least one finding at or above `--min-severity` |
 | `2` | Usage error, missing file, permission denied, or a journal that `journalctl` cannot read or does not find |
 
-Exit code 1 for a real finding makes the tool usable directly from cron, a nonzero exit is what triggers cron's own mail-on-failure behaviour, and code 2 is kept distinct so a broken cron job (wrong path, no read permission, no access to the journal) does not get silently confused with an actual detection.
+Exit code 1 for a real finding makes the tool usable directly from cron, a nonzero exit is what triggers cron's own mail-on-failure behaviour, and code 2 is kept distinct so a broken cron job (wrong path, no read permission, no access to the journal) does not get silently confused with an actual detection. A scan with `--journal` that reads the range but not the day before it still exits 1 for the findings it has, see [Reading the systemd journal](#reading-the-systemd-journal).
 
 ## Log formats supported
 
@@ -175,7 +196,15 @@ journalctl --system --output=json \
 
 That needs `journalctl` from systemd 236 or later, and read access to the system journal, as root or as a member of the `systemd-journal` group. When journalctl cannot be run, cannot read the journal or fails in any other way, the scan exits with code 2 and journalctl's message, rather than reporting nothing suspicious. It also exits 2 when the system journal holds no entries at all, as where journald keeps no journal, since journalctl does not report that by itself. Warnings that journalctl writes while it succeeds, such as a journal file it had to skip, are passed on to standard error.
 
-With `--since` or `--until`, journalctl reads only from ten minutes before the range to ten minutes after it, so a scan of the last hour does not read weeks of entries. The ten minutes let the lines of a connection be joined across the ends of the range, so the findings are the same as for a scan of the whole journal, and the counts of lines and events in the report cover the part that was read.
+With `--since` or `--until`, journalctl reads only from ten minutes before the range to ten minutes after it, so a scan of the last hour does not read weeks of entries. The ten minutes let the lines of a connection be joined across the ends of the range. When a login falls inside a range with a `--since` time, journalctl is run a second time, from the same local time on the day before the range to ten minutes into it, for the failures that count towards the login, see [Failures before the range](#failures-before-the-range). Only the entries from the addresses that logged in are kept from it, and only until their failures are counted, so the second run takes the time to read a day of entries but little memory, even when an address that logged in failed all day. So the findings are the same as when the whole journal is read with the same range, unless the failures before a login began earlier than that day, or entries came more than ten minutes out of the order of their local times, as they do where the clock was set back and in the hour that repeats when the clocks go back. The counts of lines and events in the report cover the first run.
+
+When the second run fails, journalctl's message is passed on, and a warning under the header of the report says that the failures before the range do not count:
+
+```
+warning: could not read the journal before the range, so failures before it do not count
+```
+
+The findings of the range are still reported, since the failures before it could only add to them, and the scan exits with code 1 when there are any. Without findings it exits with code 2, as it cannot tell that nothing is there, and the report ends its header with `no findings`. In JSON output, the key `failures_before_range_unread` is then added, set to `true`.
 
 A journal saved with `journalctl -o json`, which writes one entry per line, can be scanned like a log file, from a path or from stdin, so the journal of another machine can be checked too:
 
@@ -225,7 +254,7 @@ pytest
 
 There are zero runtime dependencies, on purpose. This is a tool meant to be dropped onto a server that is already having a bad day, so it should not need a package install, a virtual environment, or network access to run, a copy of the standard library is enough. For the same reason the journal is read through `journalctl`, which every systemd machine has, rather than through a binding to systemd's library.
 
-Detection is deliberately kept separate from parsing. The parser's only job is turning lines into `LogEvent`s and telling which lines of one connection repeat a guess, it knows nothing about thresholds or severities. Each detection rule is a plain function of a list of events and a config object, so a new rule can be added without touching the parser at all.
+Detection is deliberately kept separate from parsing. The parser's only job is turning lines into `LogEvent`s and telling which lines of one connection repeat a guess, it knows nothing about thresholds or severities. Each detection rule is a plain function of a list of events and a config object, so a new rule can be added without touching the parser at all. A rule that also has a parameter named `earlier`, as the rule for logins after failures has, is given what came before a `--since` time as well, for the failures before a login inside the range. From a log file that is every event before the range. With `--journal` it is only what the login rule needs, one event for each address that logs in inside the range and failed since its last login before the range, which counts those failed attempts.
 
 ## Limitations
 
@@ -237,7 +266,7 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 - Each source IP is judged on its own, there is no correlation across many IPs cooperating in the same attack.
 - IPv6 sources are judged per address, not per /64 or other prefix, so an attacker who rotates through addresses in one network can stay below the per-IP thresholds.
 - The tool has no state between runs, so scanning the same log twice reports the same findings twice, nothing is remembered. Runs that each judge their own stretch of time with `--since` and `--until` avoid that.
-- Only the events inside a `--since` and `--until` range count towards a rule. A login inside the range is critical only when enough failures from its address fall inside the range too, so an attack that starts in one hourly run and succeeds in the next can be reported with fewer failures, or not at all. A wider range sees the whole attack, at the cost of judging some events twice.
+- Only the login rule looks before a `--since` and `--until` range, for the run of failures before a login inside it. The other rules count only the events inside the range, so a burst, a high volume of failures or a spray of usernames that runs across the start of the range is judged in two parts, one in each run, and can stay below the threshold in both. A wider range sees the whole attack, at the cost of judging some events twice. `--journal` reads only a day before the range, so failures earlier than that do not count towards a login inside it. A log file is read whole, but the failures in a file that log rotation has moved away, such as `auth.log.1`, are not read.
 - This is a detection aid, not an intrusion prevention system, it does not block, throttle, or otherwise act on anything it finds.
 - Timestamps are compared as naive local times. RFC 3339 offsets are validated and then discarded, since detection only needs relative ordering within a single host's log. A log containing entries from multiple timezones would be ordered incorrectly. Journal entries carry a moment in UTC and are read in the local time of the machine running the scan.
 - Lines of text, from a log file or from the text output of journalctl, count as the OpenSSH server's by the program name they carry, since they do not say which user wrote them. Any local user can log under that name, with `logger -t sshd` for example, so a forged line can add failures or logins to the report, or end a run of failures with a login that never happened. Journal entries that `--journal` reads, or that journalctl saved as JSON with `_UID`, are checked for the user that wrote them, see [Entries that other users wrote](#entries-that-other-users-wrote).
@@ -247,6 +276,7 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 - [ ] Correlate failures across many source IPs to catch distributed attacks
 - [ ] GeoIP enrichment for source addresses
 - [x] `--since` and `--until` flags to limit the scan to a time range
+- [x] Count the failures before a `--since` time towards a login inside the range
 - [x] Read from the systemd journal directly, as an alternative to flat files
 - [x] Leave out journal entries that a user other than root wrote under the name of sshd
 - [ ] A state file so repeated runs only report new activity
