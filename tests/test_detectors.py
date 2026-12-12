@@ -7,8 +7,13 @@ tests exercise detector logic independently of the parser.
 from __future__ import annotations
 
 import dataclasses
+import functools
 from datetime import datetime, timedelta
+from typing import Any, Iterable
 
+import pytest
+
+from authlog_watch import detectors
 from authlog_watch.detectors import (
     DetectorConfig,
     detect_burst,
@@ -301,6 +306,94 @@ def test_keyboard_interactive_login_resets_the_failure_run() -> None:
     assert detect_success_after_failures(events, config) == []
 
 
+def test_failures_among_earlier_events_count_towards_a_login() -> None:
+    """Failures among the earlier events, such as those before a --since
+    time, count towards a login among the judged events, and the evidence
+    says how many came from there. The finding is first seen at the first
+    of them.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    earlier = [failure(0, username="deploy"), failure(10, username="deploy")]
+    events = [failure(20, username="deploy"), success(30, username="deploy")]
+    [finding] = detect_success_after_failures(events, config, earlier)
+    assert finding.evidence["prior_failures"] == 3
+    assert finding.evidence["failures_before_range"] == 2
+    assert (finding.first_seen, finding.last_seen) == (BASE_TIME, BASE_TIME + timedelta(seconds=30))
+    # The judged events alone hold too few failures.
+    assert detect_success_after_failures(events, config) == []
+
+
+def test_a_login_among_earlier_events_ends_the_run_but_is_not_reported() -> None:
+    """A login among the earlier events belongs to another range, so it is
+    not reported, but it ends the run of failures before it all the same.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    earlier = [failure(i) for i in range(4)] + [success(10), failure(20)]
+    events = [failure(30), success(40)]
+    assert detect_success_after_failures(events, config, earlier) == []
+    # Without that login, every earlier failure counts.
+    [finding] = detect_success_after_failures(events, config, earlier[:4] + earlier[5:])
+    assert finding.evidence["prior_failures"] == 6
+    assert finding.evidence["failures_before_range"] == 5
+    assert finding.first_seen == BASE_TIME
+    # With one more failure after it, the run after that login is long
+    # enough, and only its failures count, from its first one.
+    [finding] = detect_success_after_failures(events, config, [*earlier, failure(25)])
+    assert finding.evidence["prior_failures"] == 3
+    assert finding.evidence["failures_before_range"] == 2
+    assert finding.first_seen == BASE_TIME + timedelta(seconds=20)
+
+
+def test_failures_before_the_range_are_named_only_when_there_are_some() -> None:
+    """A run of failures that lies wholly among the judged events keeps the
+    evidence keys it always had, whatever the earlier events hold.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    events = [failure(i * 10) for i in range(3)] + [success(40)]
+    earlier_lists: list[list[LogEvent]] = [[], [success(-10)], [failure(-20, source_ip="192.0.2.1")]]
+    for earlier in earlier_lists:
+        [finding] = detect_success_after_failures(events, config, earlier)
+        assert list(finding.evidence) == ["account", "prior_failures", "succeeded_at", "method"]
+        assert finding.first_seen == BASE_TIME
+
+
+def test_a_login_is_first_seen_at_the_first_failure_of_its_run() -> None:
+    """An earlier login from the same address, and what came before it, do
+    not move the finding back. It starts at the failure that began the run.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    events = [failure(0), success(5)] + [failure(10 + i) for i in range(3)] + [success(20)]
+    [finding] = detect_success_after_failures(events, config)
+    assert (finding.first_seen, finding.last_seen) == (
+        BASE_TIME + timedelta(seconds=10),
+        BASE_TIME + timedelta(seconds=20),
+    )
+    # With no failure at all to start a run, it is first seen at the login.
+    [finding] = detect_success_after_failures([success(5)], DetectorConfig(success_after_failures=0))
+    assert finding.first_seen == finding.last_seen == BASE_TIME + timedelta(seconds=5)
+    # A closed connection line that repeats a guess made before the earlier
+    # login has no attempt of its own, so it does not start the run either.
+    late_close = repeat(7, EventType.CONNECTION_CLOSED_PREAUTH)
+    [finding] = detect_success_after_failures([*events[:2], late_close, *events[2:]], config)
+    assert finding.evidence["prior_failures"] == 3
+    assert finding.first_seen == BASE_TIME + timedelta(seconds=10)
+
+
+def test_earlier_events_go_first_where_timestamps_are_equal() -> None:
+    """Earlier events come from before the events judged, so where the two
+    share a timestamp, the earlier event is taken first. Here an earlier
+    login at the time of the first judged failure ends the run before that
+    failure, not after it.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    earlier = [failure(0), failure(1), success(5)]
+    events = [failure(5), failure(6), failure(7), success(8)]
+    [finding] = detect_success_after_failures(events, config, earlier)
+    assert finding.evidence["prior_failures"] == 3
+    assert "failures_before_range" not in finding.evidence
+    assert finding.first_seen == BASE_TIME + timedelta(seconds=5)
+
+
 def test_success_after_failures_empty_events() -> None:
     """An empty event list produces no findings."""
     assert detect_success_after_failures([], DetectorConfig()) == []
@@ -430,6 +523,109 @@ def test_run_detectors_sorts_by_severity_then_ip() -> None:
     )
     assert findings[0].severity is Severity.CRITICAL
     assert findings[0].source_ip == "198.51.100.23"
+
+
+def test_only_the_login_rule_reads_earlier_events() -> None:
+    """run_detectors gives the earlier events to the login rule alone. The
+    rules that count failures judge only the events given to them.
+    """
+    config = DetectorConfig(
+        volume_threshold=4, window_threshold=4, spray_threshold=3, success_after_failures=3
+    )
+    earlier = [failure(i, username=f"user{i}") for i in range(4)]
+    events = [success(10, username="user0")]
+    findings = run_detectors(events, config, earlier)
+    assert [(finding.rule, finding.evidence["failures_before_range"]) for finding in findings] == [
+        ("success_after_failures", 4)
+    ]
+    assert {finding.rule for finding in run_detectors(earlier + events, config)} == {
+        "high_volume",
+        "burst",
+        "username_spray",
+        "success_after_failures",
+    }
+
+
+def test_earlier_events_can_be_an_iterator_or_none() -> None:
+    """The earlier events are read once, so an iterator does as well as a
+    list, and None stands for none.
+    """
+    config = DetectorConfig(success_after_failures=3)
+    earlier = [failure(0), failure(10)]
+    events = [failure(20), success(30)]
+    [finding] = detect_success_after_failures(events, config, earlier)
+    assert detect_success_after_failures(events, config, iter(earlier)) == [finding]
+    assert detect_success_after_failures(events, config, None) == []
+    assert run_detectors(events, config, iter(earlier)) == [finding]
+    assert run_detectors(events, config, None) == []
+
+
+def test_earlier_lines_for_several_attempts_count_each() -> None:
+    """A "message repeated N times" line before the range counts as N of the
+    failures before it.
+    """
+    config = DetectorConfig(success_after_failures=6)
+    earlier = [failure(0), dataclasses.replace(failure(12), times=4)]
+    [finding] = detect_success_after_failures([failure(20), success(30)], config, earlier)
+    assert (finding.evidence["prior_failures"], finding.evidence["failures_before_range"]) == (6, 5)
+
+
+def test_with_no_threshold_only_the_logins_judged_are_reported() -> None:
+    """With a threshold of 0 every login is critical, but a login among the
+    earlier events is still left to the range that holds it.
+    """
+    config = DetectorConfig(success_after_failures=0)
+    findings = detect_success_after_failures([success(10)], config, [failure(0), success(5)])
+    assert [(f.last_seen, f.first_seen, f.evidence["prior_failures"]) for f in findings] == [
+        (BASE_TIME + timedelta(seconds=10), BASE_TIME + timedelta(seconds=10), 0)
+    ]
+
+
+def test_run_detectors_gives_earlier_events_to_each_rule_that_takes_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rule in ALL_DETECTORS is given the earlier events when it has a
+    parameter named earlier that can be passed by name. Any other rule gets
+    the judged events alone, as before there were earlier events: a rule
+    with no such parameter, one that takes it only by position, and a
+    wrapper of the login rule made with functools.wraps that takes only the
+    events and the config, though the rule it wraps takes earlier events.
+    The earlier events reach every rule that takes them, even when they come
+    as an iterator, which only the first rule could read.
+    """
+    seen: dict[str, list[LogEvent]] = {}
+
+    def custom(events: list[LogEvent], config: DetectorConfig, earlier: Iterable[LogEvent]) -> list[Any]:
+        seen["custom"] = list(earlier)
+        return []
+
+    def by_name(events: list[LogEvent], config: DetectorConfig, *, earlier: Iterable[LogEvent]) -> list[Any]:
+        seen["by_name"] = list(earlier)
+        return []
+
+    def plain(events: list[LogEvent], config: DetectorConfig) -> list[Any]:
+        seen["plain"] = list(events)
+        return []
+
+    def by_position(
+        events: list[LogEvent], config: DetectorConfig, earlier: Iterable[LogEvent] = (), /
+    ) -> list[Any]:
+        seen["by_position"] = list(earlier)
+        return []
+
+    @functools.wraps(detect_success_after_failures)
+    def wrapped(events: list[LogEvent], config: DetectorConfig) -> list[Any]:
+        seen["wrapped"] = list(events)
+        return detect_success_after_failures(events, config)
+
+    rules = [detect_success_after_failures, custom, by_name, plain, by_position, wrapped]
+    monkeypatch.setattr(detectors, "ALL_DETECTORS", rules)
+    config = DetectorConfig(success_after_failures=3)
+    earlier = [failure(0), failure(10)]
+    events = [failure(20), success(30)]
+    [finding] = run_detectors(events, config, iter(earlier))
+    assert finding.evidence["failures_before_range"] == 2
+    assert seen == {"custom": earlier, "by_name": earlier, "plain": events, "by_position": [], "wrapped": events}
 
 
 def test_run_detectors_empty_events() -> None:

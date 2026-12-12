@@ -39,11 +39,15 @@ def _evidence_line(finding: Finding) -> str | None:
     """
     evidence = finding.evidence
     if finding.rule == "success_after_failures":
-        return (
+        line = (
             f"method={evidence['method']}  "
             f"succeeded={evidence['succeeded_at']}  "
             f"prior_failures={evidence['prior_failures']}"
         )
+        # How many of the failures came before a --since time.
+        if "failures_before_range" in evidence:
+            line += f"  before_range={evidence['failures_before_range']}"
+        return line
     if finding.rule == "username_spray":
         sample = evidence["usernames_sample"]
         extra = evidence["distinct_usernames"] - len(sample)
@@ -107,25 +111,42 @@ def _untrusted_warning(result: ScanResult, use_color: bool) -> str | None:
     return f"{label} left out {entries} that {writers} wrote instead of root, possibly forged"
 
 
+def _unread_warning(result: ScanResult, use_color: bool) -> str | None:
+    """Warn that the failures before a ``--since`` time could not be read,
+    so that they did not count towards the logins inside the range.
+
+    ``None`` when they were read, or were not needed.
+    """
+    if not result.before_range_unread:
+        return None
+    label = f"{_WARNING_COLOR}warning:{_RESET}" if use_color else "warning:"
+    return f"{label} could not read the journal before the range, so failures before it do not count"
+
+
 def render_text(result: ScanResult, use_color: bool) -> str:
     """Render a scan result as aligned, human-readable terminal output.
 
-    A warning under the header says how many journal entries were left out
-    because users other than root wrote them under the name of sshd. A scan
-    with such entries and no findings does not say that nothing suspicious
-    was found.
+    Warnings under the header say how many journal entries were left out
+    because users other than root wrote them under the name of sshd, and
+    whether the failures before the range could not be read. A scan with
+    such a warning and no findings does not say that nothing suspicious was
+    found.
     """
     header = (
         f"authlog-watch  scanned {_count(result.lines_read, 'line')}, "
         f"parsed {_count(result.events_parsed, 'event')}{_range_clause(result)}"
     )
-    untrusted = _untrusted_warning(result, use_color)
+    warnings = [
+        warning
+        for warning in (_untrusted_warning(result, use_color), _unread_warning(result, use_color))
+        if warning is not None
+    ]
     if not result.findings:
-        if untrusted is None:
+        if not warnings:
             return f"{header}, nothing suspicious found"
-        return f"{header}, no findings\n{untrusted}"
+        return "\n".join([f"{header}, no findings", *warnings])
 
-    lines: list[str] = [header] if untrusted is None else [header, untrusted]
+    lines: list[str] = [header, *warnings]
     lines.append("")
 
     # IPv4 addresses fit the fixed column. A longer IPv6 address widens it for

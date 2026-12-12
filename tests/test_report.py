@@ -146,6 +146,40 @@ def test_warning_is_yellow_in_colour() -> None:
     ]
 
 
+def test_failures_before_the_range_that_could_not_be_read_get_a_warning() -> None:
+    """When the failures before the range could not be read, a warning under
+    the header says that they do not count, after the warning of entries
+    left out, and a report without findings does not say that nothing
+    suspicious was found.
+    """
+    line = "warning: could not read the journal before the range, so failures before it do not count"
+    result = ScanResult(events_parsed=2, lines_read=3, before_range_unread=True)
+    assert render_text(result, use_color=False).splitlines() == [
+        "authlog-watch  scanned 3 lines, parsed 2 events, no findings",
+        line,
+    ]
+    result.untrusted = {1000: 1}
+    result.findings = [_finding("192.0.2.77")]
+    assert render_text(result, use_color=True).splitlines()[:5] == [
+        "authlog-watch  scanned 3 lines, parsed 2 events",
+        "\033[33mwarning:\033[0m left out 1 sshd journal entry that uid 1000 wrote instead of root, possibly forged",
+        line.replace("warning:", "\033[33mwarning:\033[0m"),
+        "",
+        "  \033[33mMEDIUM  \033[0m  192.0.2.77      11 failed attempts as root",
+    ]
+
+
+def test_json_says_when_failures_before_the_range_could_not_be_read() -> None:
+    """JSON output adds failures_before_range_unread, last, only when the
+    failures before the range could not be read.
+    """
+    whole = ["findings", "events_parsed", "lines_read", "lines_unparsed", "max_severity"]
+    payload = json.loads(render_json(ScanResult(before_range_unread=True, untrusted={33: 1})))
+    assert list(payload) == [*whole, "entries_untrusted", "untrusted_writers", "failures_before_range_unread"]
+    assert payload["failures_before_range_unread"] is True
+    assert "failures_before_range_unread" not in json.loads(render_json(ScanResult(untrusted={33: 1})))
+
+
 def test_json_counts_entries_other_users_wrote_only_when_there_are_any() -> None:
     """JSON output adds how many entries were left out and how many each
     user id wrote, in ascending order of user id, and keeps its keys when

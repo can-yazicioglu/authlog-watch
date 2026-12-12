@@ -12,7 +12,7 @@ import math
 import os
 import subprocess
 import tempfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Generator, Iterator
 
 from authlog_watch.parser import _CONNECTION_REACH
@@ -40,9 +40,14 @@ FIELDS = (
 # The lines of one connection lie at most ten minutes apart, so the parser
 # joins lines that far apart. Reading that much more of the journal on
 # either side of a --since and --until range lets it join a line inside the
-# range to the lines of its connection outside it, so a range gets the same
-# findings as a scan of the whole journal.
+# range to the lines of its connection outside it.
 MARGIN = _CONNECTION_REACH
+
+# Failures before a --since time count towards a login inside the range, see
+# authlog_watch.detectors.detect_success_after_failures. When the range holds
+# a login, the journal is read a second time from this long before --since,
+# for the failures from the addresses that logged in.
+LOOKBACK = timedelta(days=1)
 
 # Asks for the last entry of the system journal, whatever its program. With
 # JSON output journalctl writes nothing and no message when it finds no
@@ -56,15 +61,21 @@ class JournalError(Exception):
     """journalctl could not be run, failed, or found no journal."""
 
 
-def journalctl_command(since: datetime | None = None, until: datetime | None = None) -> list[str]:
+def journalctl_command(
+    since: datetime | None = None,
+    until: datetime | None = None,
+    *,
+    lookback: timedelta = MARGIN,
+) -> list[str]:
     """Return the journalctl command that writes the OpenSSH server's
     entries in the system journal as JSON, one entry per line.
 
     ``since`` and ``until`` are local times, as given to ``--since`` and
-    ``--until``. The command reads from ten minutes before ``since`` to ten
-    minutes after ``until``, see ``MARGIN``, and an end left open, or one
-    that lies outside the dates journalctl takes, reads to that end of the
-    journal.
+    ``--until``. The command reads from ``lookback`` before ``since``, ten
+    minutes unless given, to ten minutes after ``until``, see ``MARGIN``,
+    and an end left open, or one that lies outside the dates journalctl
+    takes, reads to that end of the journal. ``lookback`` is counted on the
+    local clock, so a day before a time is the same time on the day before.
     """
     command = [
         "journalctl",
@@ -75,7 +86,7 @@ def journalctl_command(since: datetime | None = None, until: datetime | None = N
     ]
     command += [f"--identifier={name}" for name in IDENTIFIERS]
     if since is not None:
-        start = _instant(since, -MARGIN, earliest=True)
+        start = _instant(since, -lookback, earliest=True)
         if start is not None and start > 0:
             command.append(f"--since=@{math.floor(start)}")
     if until is not None:
@@ -113,8 +124,14 @@ class JournalReader:
     corrupted journal file it skipped, is kept in ``warnings``.
     """
 
-    def __init__(self, since: datetime | None = None, until: datetime | None = None) -> None:
-        self.command = journalctl_command(since, until)
+    def __init__(
+        self,
+        since: datetime | None = None,
+        until: datetime | None = None,
+        *,
+        lookback: timedelta = MARGIN,
+    ) -> None:
+        self.command = journalctl_command(since, until, lookback=lookback)
         self.warnings = ""
 
     def __iter__(self) -> Iterator[str]:

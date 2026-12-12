@@ -180,6 +180,11 @@ class ScanResult:
     ``untrusted`` counts the journal entries left out because a user other
     than root wrote them, by that user's id. In a scan limited to a time
     range it counts only the entries inside the range.
+
+    ``before_range_unread`` is True when the failures before a ``--since``
+    time could not be read, as when journalctl failed to read the journal
+    before the range, so that they did not count towards the logins inside
+    it.
     """
 
     findings: list[Finding] = field(default_factory=list)
@@ -190,6 +195,7 @@ class ScanResult:
     until: datetime | None = None
     events_in_range: int | None = None
     untrusted: dict[int, int] = field(default_factory=dict)
+    before_range_unread: bool = False
 
     @property
     def has_range(self) -> bool:
@@ -206,9 +212,11 @@ class ScanResult:
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-safe dict representation of this scan result.
 
-        The range keys are added only for a scan limited to a time range, and
-        the keys of the entries left out only when some were, so the output
-        of any other scan keeps exactly its earlier keys.
+        The range keys are added only for a scan limited to a time range, the
+        keys of the entries left out only when some were, and
+        ``failures_before_range_unread`` only when the failures before the
+        range could not be read, so the output of any other scan keeps
+        exactly its earlier keys.
         """
         result: dict[str, Any] = {
             "findings": [finding.to_dict() for finding in self.findings],
@@ -226,4 +234,6 @@ class ScanResult:
             result["untrusted_writers"] = [
                 {"uid": uid, "entries": count} for uid, count in sorted(self.untrusted.items())
             ]
+        if self.before_range_unread:
+            result["failures_before_range_unread"] = True
         return result

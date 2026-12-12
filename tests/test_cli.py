@@ -100,6 +100,9 @@ def test_main_flags_ipv6_attacker_in_sshd_session_log(capsys: pytest.CaptureFixt
         ("success_after_failures", "2001:db8:4::17"),
     ]
     assert payload["findings"][0]["evidence"]["prior_failures"] == 4
+    # First seen at the failed password that counts the first guess, not at
+    # the "Invalid user" line before it, which only repeats that guess.
+    assert payload["findings"][0]["first_seen"] == "2026-03-02T21:41:11.104512"
 
 
 # The README shows this exact report. Any change to it must be deliberate.
@@ -203,15 +206,18 @@ def test_a_range_starting_between_the_lines_of_a_guess_counts_it_once(
 ) -> None:
     """A guess is dated by its failed attempt. The closed connection line
     sshd logs a second later still repeats it when --since falls between
-    the two, so a guess made before the range is not counted inside it.
+    the two. The guess made before the range then counts once towards the
+    login inside it, as a failure before the range, and not at all in the
+    burst that the range holds.
     """
-    exit_code = main(
-        [PASSWORD_LOG, "--json", "--year", "2026", "--since", "2026-12-05T09:03:05", "--min-severity", "critical"]
-    )
+    exit_code = main([PASSWORD_LOG, "--json", "--year", "2026", "--since", "2026-12-05T09:03:05"])
     payload = json.loads(capsys.readouterr().out)
     assert exit_code == 1
     assert payload["events_in_range"] == 28
-    assert payload["findings"][0]["evidence"]["prior_failures"] == 5
+    findings = {(finding["rule"], finding["source_ip"]): finding for finding in payload["findings"]}
+    login = findings["success_after_failures", "203.0.113.50"]["evidence"]
+    assert (login["prior_failures"], login["failures_before_range"]) == (6, 1)
+    assert findings["burst", "203.0.113.50"]["evidence"]["peak_count"] == 5
 
 
 def test_a_range_ending_between_the_lines_of_a_guess_leaves_it_out(
@@ -294,10 +300,77 @@ def test_until_leaves_out_events_at_its_time(capsys: pytest.CaptureFixture[str])
     assert "success_after_failures" not in {finding["rule"] for finding in payload["findings"]}
 
 
-def test_failures_before_since_are_not_counted(capsys: pytest.CaptureFixture[str]) -> None:
-    """Only the failures inside the range count towards a later login."""
-    _, payload = _scan_json(capsys, "--since", "2026-01-12T03:21", "--min-severity", "critical")
-    assert payload["findings"][0]["evidence"]["prior_failures"] == 3
+def test_failures_before_since_count_towards_a_login_inside_it(capsys: pytest.CaptureFixture[str]) -> None:
+    """Three of the six failures before the login at 03:22:30 lie before
+    --since 03:21. They count towards it all the same, the evidence says how
+    many came before the range, and the finding is first seen at the first
+    failure, as in a scan of the whole log.
+    """
+    _, whole = _scan_json(capsys, "--min-severity", "critical")
+    exit_code, payload = _scan_json(capsys, "--since", "2026-01-12T03:21", "--min-severity", "critical")
+    assert exit_code == 1
+    [expected], [finding] = whole["findings"], payload["findings"]
+    assert finding["evidence"] == {**expected["evidence"], "failures_before_range": 3}
+    assert finding["evidence"]["prior_failures"] == 6
+    assert (finding["first_seen"], finding["last_seen"]) == ("2026-01-12T03:20:00", "2026-01-12T03:22:30")
+    assert (expected["first_seen"], expected["last_seen"]) == (finding["first_seen"], finding["last_seen"])
+    # The same with an end to the range, as the hourly cron job gives one.
+    exit_code, payload = _scan_json(
+        capsys, "--since", "2026-01-12T03:21", "--until", "2026-01-12T04:00", "--min-severity", "critical"
+    )
+    assert (exit_code, payload["findings"]) == (1, [finding])
+
+
+def test_text_report_says_how_many_failures_came_before_the_range(capsys: pytest.CaptureFixture[str]) -> None:
+    """The text report adds the failures before the range to the login's
+    evidence line, and only when there were some.
+    """
+    arguments = [SAMPLE_LOG, "--no-color", "--year", "2026", "--min-severity", "critical"]
+    exit_code = main([*arguments, "--since", "2026-01-12T03:21"])
+    assert exit_code == 1
+    assert capsys.readouterr().out == (
+        "authlog-watch  scanned 66 lines, parsed 47 events, 15 since 2026-01-12T03:21:00\n"
+        "\n"
+        "  CRITICAL  198.51.100.23   successful login as deploy after 6 failed attempts\n"
+        "            method=password  succeeded=2026-01-12T03:22:30  prior_failures=6  before_range=3\n"
+        "\n"
+        "1 finding  (1 critical)\n"
+    )
+    assert main([*arguments, "--since", "2026-01-12T03:20"]) == 1
+    assert "            method=password  succeeded=2026-01-12T03:22:30  prior_failures=6\n" in capsys.readouterr().out
+
+
+def test_a_login_before_since_is_not_reported(capsys: pytest.CaptureFixture[str]) -> None:
+    """The login at 03:22:30 lies before --since 03:22:31. Its failures are
+    read, but the login belongs to the range before, so this range has no
+    login to report.
+    """
+    exit_code, payload = _scan_json(capsys, "--since", "2026-01-12T03:22:31", "--min-severity", "critical")
+    assert (exit_code, payload["findings"]) == (0, [])
+
+
+@pytest.mark.parametrize(
+    "split",
+    ["2026-01-12T03:00", "2026-01-12T03:20", "2026-01-12T03:21:15", "2026-01-12T03:22:30", "2026-01-12T03:22:31"],
+)
+def test_ranges_that_meet_report_a_login_once(capsys: pytest.CaptureFixture[str], split: str) -> None:
+    """However a log is split into two ranges that meet, as runs that each
+    judge one hour split it, the login after failures is reported once, by
+    the range that holds it, with the count of a scan of the whole log.
+    """
+
+    def logins(*args: str) -> list[dict]:
+        _, payload = _scan_json(capsys, "--min-severity", "critical", *args)
+        for finding in payload["findings"]:
+            finding["evidence"].pop("failures_before_range", None)
+        return payload["findings"]
+
+    whole = logins()
+    assert [
+        (finding["source_ip"], finding["evidence"]["succeeded_at"], finding["evidence"]["prior_failures"])
+        for finding in whole
+    ] == [("198.51.100.23", "2026-01-12T03:22:30", 6)]
+    assert logins("--until", split) + logins("--since", split) == whole
 
 
 def test_json_keys_keep_their_order(capsys: pytest.CaptureFixture[str]) -> None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import operator
 import os
 import sys
 from collections import Counter
@@ -10,9 +12,9 @@ from datetime import datetime
 
 from authlog_watch import __version__
 from authlog_watch.detectors import DetectorConfig, run_detectors
-from authlog_watch.journal import JournalError, JournalReader
-from authlog_watch.models import ScanResult, Severity
-from authlog_watch.parser import parse_log
+from authlog_watch.journal import LOOKBACK, MARGIN, JournalError, JournalReader
+from authlog_watch.models import LogEvent, ScanResult, Severity
+from authlog_watch.parser import _mark_repeated_attempts, parse_line, parse_log
 from authlog_watch.report import render_json, render_text
 from authlog_watch.timerange import events_in_range, parse_time
 
@@ -23,6 +25,15 @@ _DEFAULT_PATH = "/var/log/auth.log"
 # The clock that spans such as "2h" count back from, and that the year of
 # syslog timestamps is checked against. Tests replace it.
 _now = datetime.now
+
+# The second read of the journal, for the failures before a --since time,
+# takes a day of entries, and an address that logs in inside the range can
+# have failed all day. Its events are counted a block at a time as they are
+# read, rather than all kept, see _RunsBefore, in blocks of at least this
+# many events. Tests make it smaller.
+_BLOCK_EVENTS = 10_000
+
+_timestamp = operator.attrgetter("timestamp")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -113,9 +124,10 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="TIME",
         default=None,
         help=(
-            "Judge only events at or after TIME: a local date and time such as "
-            "2026-01-12T03:15, a span before now such as 30m, 2h or 7d, today, "
-            "yesterday or now. Default: the start of the log"
+            "Judge only events at or after TIME, though the failures before it "
+            "count towards a login after it. TIME is a local date and time such "
+            "as 2026-01-12T03:15, a span before now such as 30m, 2h or 7d, "
+            "today, yesterday or now. Default: the start of the log"
         ),
     )
     parser.add_argument(
@@ -137,6 +149,96 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+class _RunsBefore:
+    """The failed attempts of each address since its last login before a
+    time, counted from events that come in about the order of their times,
+    as journalctl writes them.
+
+    An event waits until the events read reach twenty minutes past it. By
+    then the lines of its connection, which lie at most ten minutes apart,
+    see ``MARGIN``, have come and been joined to it, even those that came
+    up to ten minutes out of time order. Then it is counted in the order of
+    the times, as
+    :func:`~authlog_watch.detectors.detect_success_after_failures` counts
+    events. journalctl writes entries in the order they came, so an event
+    comes further out of the order of the local times only where the clock
+    was set back, or in the hour that repeats when the clocks go back. Such
+    an event counts after the events counted before it came, rather than
+    at its time.
+    """
+
+    def __init__(self, before: datetime) -> None:
+        self._before = before
+        self._newest: datetime | None = None
+        # The events not counted yet, in the order they came, and how many
+        # of them came since the waiting events were last counted.
+        self._waiting: list[LogEvent] = []
+        self._fresh = 0
+        # Each address with its failed attempts since its last login, and
+        # the first event that counts towards them.
+        self._runs: dict[str, tuple[int, LogEvent]] = {}
+
+    def add(self, event: LogEvent) -> None:
+        """Take the next event."""
+        self._waiting.append(event)
+        if self._newest is None or event.timestamp > self._newest:
+            self._newest = event.timestamp
+        self._fresh += 1
+        # At least as many events come between two counts as wait after the
+        # first, so that joining the lines takes linear time.
+        if self._fresh >= max(_BLOCK_EVENTS, len(self._waiting) - self._fresh):
+            self._count(min(self._newest - 2 * MARGIN, self._before))
+
+    def _count(self, end: datetime) -> None:
+        """Count the waiting events before ``end``."""
+        self._fresh = 0
+        # This marks in place the lines that repeat a guess of their
+        # connection, which stay marked as they wait.
+        _mark_repeated_attempts(self._waiting)
+        ready = sorted((event for event in self._waiting if event.timestamp < end), key=_timestamp)
+        self._waiting = [event for event in self._waiting if event.timestamp >= end]
+        for event in ready:
+            if not event.is_failure:
+                self._runs.pop(event.source_ip, None)
+            elif event.failed_attempts:
+                attempts, first = self._runs.get(event.source_ip, (0, event))
+                self._runs[event.source_ip] = (attempts + event.failed_attempts, first)
+
+    def events(self) -> list[LogEvent]:
+        """Count the events before the time, and return for each address
+        with failed attempts since its last login one event that counts
+        them all, dated at the first of them.
+        """
+        self._count(self._before)
+        return [dataclasses.replace(first, times=attempts) for attempts, first in self._runs.values()]
+
+
+def _journal_before(since: datetime, addresses: set[str], shown: str) -> list[LogEvent]:
+    """Read the journal again from a day before ``since``, see ``LOOKBACK``,
+    and return for each of ``addresses`` with failed attempts since its last
+    login before ``since`` one event that counts them all, see
+    ``_RunsBefore``.
+
+    Only the entries from those addresses are kept, and only until they are
+    counted, so a day of entries costs the time to read it but little
+    memory. The read goes on to ten minutes after ``since``, so that the
+    lines of a connection across ``since`` are joined as in the first read.
+    Warnings that journalctl writes are passed on, apart from those in
+    ``shown``, which the first read passed on already.
+    """
+    reader = JournalReader(since, since, lookback=LOOKBACK)
+    runs = _RunsBefore(since)
+    for line in reader:
+        event = parse_line(line)
+        if event is not None and event.source_ip in addresses:
+            runs.add(event)
+    passed_on = set(shown.splitlines())
+    for warning in reader.warnings.splitlines():
+        if warning not in passed_on:
+            print(f"journalctl: {warning}", file=sys.stderr)
+    return runs.events()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the authlog-watch CLI and return a process exit code.
 
@@ -144,7 +246,11 @@ def main(argv: list[str] | None = None) -> int:
     one does, 2 for usage errors, a missing file, a permission error, or a
     journal that journalctl cannot read. A ``--since`` or ``--until`` value
     that cannot be read, or a ``--since`` later than ``--until``, is a usage
-    error, and so is a path given with ``--journal``.
+    error, and so is a path given with ``--journal``. With ``--journal``,
+    a login inside the range has journalctl read the day before the range
+    too, for the failures before the login. When that read fails, the
+    report warns that those failures do not count, and a scan with no
+    findings exits 2.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -205,6 +311,29 @@ def main(argv: list[str] | None = None) -> int:
     # connection are joined across the ends of the range.
     has_range = since is not None or until is not None
     judged = events_in_range(log.events, since, until) if has_range else log.events
+    # A login inside the range is judged with the failures from its address
+    # before the range as well, so a brute force that began before the range
+    # is reported in full when its login falls inside it.
+    earlier: list[LogEvent] = []
+    incomplete = False
+    if since is not None and not args.journal:
+        earlier = events_in_range(log.events, None, since)
+    elif since is not None:
+        # The journal was read from only ten minutes before the range. Only
+        # the addresses that log in inside the range need more of it.
+        addresses = {event.source_ip for event in judged if event.is_success}
+        if addresses:
+            try:
+                earlier = _journal_before(since, addresses, shown=journal.warnings)
+            except JournalError as error:
+                # Failures before the range only add to the runs that end in
+                # the logins inside it, so what is found without them is
+                # found with them too, and is reported with a warning.
+                print(
+                    f"authlog-watch: error: cannot read the failures before --since: {error}",
+                    file=sys.stderr,
+                )
+                incomplete = True
     # Journal entries that other users wrote under the name of sshd are
     # reported for the range they fall in, like the findings, so that runs
     # judging one hour each report every such entry once.
@@ -217,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
         spray_threshold=args.spray_threshold,
         success_after_failures=args.success_after_failures,
     )
-    findings = run_detectors(judged, config)
+    findings = run_detectors(judged, config, earlier)
 
     min_severity = Severity[args.min_severity.upper()]
     findings = [finding for finding in findings if finding.severity >= min_severity]
@@ -231,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
         until=until,
         events_in_range=len(judged) if has_range else None,
         untrusted=dict(Counter(event.uid for event in untrusted if event.uid is not None)),
+        before_range_unread=incomplete,
     )
 
     use_color = (
@@ -244,4 +374,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(render_text(result, use_color=use_color))
 
-    return 1 if findings else 0
+    if findings:
+        return 1
+    # A scan that found nothing without the failures before the range
+    # cannot tell that nothing is there.
+    return 2 if incomplete else 0
