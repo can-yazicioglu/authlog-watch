@@ -10,6 +10,7 @@ import io
 import operator
 import os
 import sys
+import traceback
 from collections import Counter
 from datetime import MAXYEAR, MINYEAR, datetime, timedelta
 from typing import Callable, TextIO
@@ -337,7 +338,29 @@ def main(argv: list[str] | None = None) -> int:
     does, the rest of the report is dropped, and the exit code still tells
     what the scan found. When the report cannot be written for another
     reason, such as a full disk, the error says so, and a scan with no
-    findings exits 2 as well.
+    findings exits 2 as well. Any other error that stops the scan is a
+    bug. Python would exit 1, the code for findings, so its traceback is
+    written and the code is 2 instead.
+    """
+    try:
+        return _scan(argv)
+    except Exception as error:
+        # Standard error can be closed, or on a full disk as well.
+        if sys.stderr is not None:
+            try:
+                traceback.print_exc()
+                print(
+                    f"authlog-watch: error: unexpected {type(error).__name__}, the scan did not finish",
+                    file=sys.stderr,
+                )
+            except OSError:
+                _discard(sys.stderr)
+        return 2
+
+
+def _scan(argv: list[str] | None) -> int:
+    """Run the CLI as :func:`main` does, which turns an error this does not
+    expect into exit code 2.
     """
     parser = build_parser()
     args = parser.parse_args(argv)

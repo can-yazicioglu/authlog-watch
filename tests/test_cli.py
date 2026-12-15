@@ -892,3 +892,89 @@ def test_closed_stdout_still_gives_the_exit_code(
     monkeypatch.setattr(sys, "stdout", None)
     assert main([SAMPLE_LOG]) == 1
     assert capsys.readouterr().err == ""
+
+
+def test_unexpected_error_exits_two_with_its_traceback(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A bug that stops the scan exits 2, which Python would make 1, the
+    code for findings, and its traceback is written for the bug report.
+    """
+
+    def broken(*args: object, **kwargs: object) -> list[object]:
+        raise RuntimeError("a detector broke")
+
+    monkeypatch.setattr("authlog_watch.cli.run_detectors", broken)
+    assert main([SAMPLE_LOG]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("Traceback (most recent call last):\n")
+    assert captured.err.endswith(
+        "RuntimeError: a detector broke\n"
+        "authlog-watch: error: unexpected RuntimeError, the scan did not finish\n"
+    )
+
+
+class _BrokenOutput(io.TextIOBase):
+    """A standard error whose writes fail."""
+
+    def write(self, text: str) -> int:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+
+@pytest.mark.parametrize("stderr", [lambda: None, _BrokenOutput], ids=["closed", "failing"])
+def test_unexpected_error_exits_two_where_stderr_cannot_be_written(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, stderr: Callable[[], object]
+) -> None:
+    """The traceback is left out where stderr is closed or fails, and does
+    not go to stdout, where print sends what has no stream.
+    """
+
+    def broken(*args: object, **kwargs: object) -> list[object]:
+        raise RuntimeError("a detector broke")
+
+    monkeypatch.setattr("authlog_watch.cli.run_detectors", broken)
+    monkeypatch.setattr(sys, "stderr", stderr())
+    assert main([SAMPLE_LOG]) == 2
+    assert capsys.readouterr().out == ""
+
+
+# A run of authlog-watch with a bug in the rules.
+_BROKEN_RUN = """\
+import sys
+from authlog_watch import cli
+def broken(*args, **kwargs):
+    raise RuntimeError('a detector broke')
+cli.run_detectors = broken
+sys.exit(cli.main(sys.argv[1:]))
+"""
+
+
+@needs_dev_full
+@pytest.mark.parametrize("unbuffered", [False, True])
+def test_unexpected_error_with_stderr_on_a_full_disk_exits_two(unbuffered: bool) -> None:
+    """A bug still exits 2 where its traceback cannot be written, rather
+    than 120, as Python would make it as it exits.
+    """
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run(
+            [sys.executable, "-c", _BROKEN_RUN, SAMPLE_LOG],
+            stdout=subprocess.PIPE,
+            stderr=full,
+            cwd=ROOT,
+            env=_child_environment(unbuffered=unbuffered),
+            timeout=120,
+            check=False,
+        )
+    assert (result.returncode, result.stdout) == (2, b"")
+
+
+def test_interrupt_is_left_to_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ctrl-C still stops the scan as Python stops it."""
+
+    def interrupted(*args: object, **kwargs: object) -> list[object]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("authlog_watch.cli.run_detectors", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        main([SAMPLE_LOG])
