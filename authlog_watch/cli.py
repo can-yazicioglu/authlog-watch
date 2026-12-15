@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import errno
 import operator
 import os
 import sys
@@ -268,13 +269,28 @@ def _journal_before(since: datetime, addresses: set[str], shown: str) -> list[Lo
     return runs.events()
 
 
+def _read_log(path: str) -> list[str]:
+    """Return the lines of the log file at ``path``, or of standard input
+    for ``"-"``.
+    """
+    if path != "-":
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            return handle.readlines()
+    stdin = sys.stdin
+    # Python has no standard input when it starts with that closed, and a
+    # program that calls main can close it.
+    if stdin is None or stdin.closed:
+        raise OSError(errno.EBADF, "it is closed")
+    return stdin.readlines()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the authlog-watch CLI and return a process exit code.
 
     Exit codes: 0 when no findings meet ``--min-severity``, 1 when at least
-    one does, 2 for usage errors, a missing file, a permission error, or a
-    journal that journalctl cannot read. A ``--since`` or ``--until`` value
-    that cannot be read, or a ``--since`` later than ``--until``, is a usage
+    one does, 2 for usage errors, a log that cannot be read, or a journal
+    that journalctl cannot read. A ``--since`` or ``--until`` value that
+    cannot be read, or a ``--since`` later than ``--until``, is a usage
     error, and so are a path given with ``--journal`` and a
     ``--window-seconds`` or ``--year`` out of range. With ``--journal``, a
     login inside the range has journalctl read the day before the range
@@ -314,11 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         path = _DEFAULT_PATH if args.path is None else args.path
         try:
-            if path == "-":
-                lines = sys.stdin.readlines()
-            else:
-                with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                    lines = handle.readlines()
+            lines = _read_log(path)
         except FileNotFoundError:
             # Many systems keep their logs only in the journal now, and
             # write no auth.log at all.
@@ -333,6 +345,15 @@ def main(argv: list[str] | None = None) -> int:
                 "(try running with sudo)",
                 file=sys.stderr,
             )
+            return 2
+        except IsADirectoryError:
+            print(f"authlog-watch: error: {path} is a directory, not a log file", file=sys.stderr)
+            return 2
+        except OSError as error:
+            # Such as a closed standard input, a loop of symbolic links, or
+            # a disk that fails during the read.
+            name = "standard input" if path == "-" else path
+            print(f"authlog-watch: error: cannot read {name}: {error.strerror or error}", file=sys.stderr)
             return 2
         log = parse_log(lines, default_year=args.year, now=now)
 

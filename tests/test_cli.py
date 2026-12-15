@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import errno
+import io
 import json
+import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
 from authlog_watch.cli import main
 
-SAMPLE_LOG = str(Path(__file__).parent.parent / "samples" / "auth.log")
+ROOT = Path(__file__).parent.parent
+SAMPLE_LOG = str(ROOT / "samples" / "auth.log")
 
 
 def test_main_against_sample_exits_one(capsys: pytest.CaptureFixture[str]) -> None:
@@ -547,3 +554,87 @@ def test_longest_window_finds_bursts(capsys: pytest.CaptureFixture[str]) -> None
         ("203.0.113.44", 25),
     ]
     assert {burst["evidence"]["window_seconds"] for burst in bursts} == {86399999999999}
+
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="POSIX reports these errors differently")
+
+
+def _child_environment(*, unbuffered: bool = False, **extra: str) -> dict[str, str]:
+    """Return the environment for authlog-watch run as a child process,
+    whose standard output Python buffers as it buffers a pipe, or writes
+    at once with ``unbuffered``, as PYTHONUNBUFFERED asks, with ``extra``
+    added.
+    """
+    environment = {name: value for name, value in os.environ.items() if name != "PYTHONUNBUFFERED"}
+    if unbuffered:
+        environment["PYTHONUNBUFFERED"] = "1"
+    return {**environment, **extra}
+
+
+@posix_only
+def test_folder_given_as_the_log_is_an_error(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    """A folder cannot be read as a log, which exits 2 rather than 1."""
+    assert main([str(tmp_path)]) == 2
+    assert capsys.readouterr().err == f"authlog-watch: error: {tmp_path} is a directory, not a log file\n"
+
+
+@posix_only
+def test_log_that_cannot_be_opened_is_an_error(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    """Any other error opening or reading the log exits 2 and names it."""
+    loop = tmp_path / "auth.log"
+    loop.symlink_to(loop)
+    assert main([str(loop)]) == 2
+    assert capsys.readouterr().err == f"authlog-watch: error: cannot read {loop}: {os.strerror(errno.ELOOP)}\n"
+
+
+def _closed_stream() -> io.TextIOWrapper:
+    """Return a text stream that is closed."""
+    stream = io.TextIOWrapper(io.BytesIO())
+    stream.close()
+    return stream
+
+
+@pytest.mark.parametrize("stdin", [lambda: None, _closed_stream], ids=["none", "closed"])
+def test_closed_stdin_is_an_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, stdin: Callable[[], object]
+) -> None:
+    """Python has no stdin when it starts with that closed, and a program
+    that calls main can close it.
+    """
+    monkeypatch.setattr(sys, "stdin", stdin())
+    assert main(["-"]) == 2
+    assert capsys.readouterr().err == "authlog-watch: error: cannot read standard input: it is closed\n"
+
+
+@posix_only
+def test_closed_stdin_of_a_run_is_an_error() -> None:
+    """The same for a shell that closes stdin."""
+    result = subprocess.run(
+        ["sh", "-c", 'exec "$0" -m authlog_watch - <&-', sys.executable],
+        capture_output=True,
+        cwd=ROOT,
+        env=_child_environment(),
+        timeout=120,
+        check=False,
+    )
+    assert (result.returncode, result.stdout, result.stderr) == (
+        2,
+        b"",
+        b"authlog-watch: error: cannot read standard input: it is closed\n",
+    )
+
+
+class _FailingInput(io.TextIOBase):
+    """A standard input whose reads fail, as on a disk that does."""
+
+    def readlines(self, hint: int = -1) -> list[str]:
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+
+def test_stdin_that_cannot_be_read_is_an_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error reading stdin exits 2 and names it."""
+    monkeypatch.setattr(sys, "stdin", _FailingInput())
+    assert main(["-"]) == 2
+    assert capsys.readouterr().err == f"authlog-watch: error: cannot read standard input: {os.strerror(errno.EIO)}\n"
