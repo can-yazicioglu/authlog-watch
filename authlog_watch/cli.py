@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import errno
+import io
 import operator
 import os
 import sys
@@ -272,6 +274,13 @@ def _journal_before(since: datetime, addresses: set[str], shown: str) -> list[Lo
 def _read_log(path: str) -> list[str]:
     """Return the lines of the log file at ``path``, or of standard input
     for ``"-"``.
+
+    Both are read alike, as UTF-8 with any byte that does not fit replaced,
+    and with ``\\r\\n`` and ``\\r`` ending a line as ``\\n`` does. Python
+    reads standard input in the encoding of the locale instead, and in a
+    locale such as en_US.UTF-8 fails at the first byte that does not fit,
+    and on POSIX it ends lines only at ``\\n``, so that no line of a log
+    with Windows line endings would match.
     """
     if path != "-":
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
@@ -281,6 +290,10 @@ def _read_log(path: str) -> list[str]:
     # program that calls main can close it.
     if stdin is None or stdin.closed:
         raise OSError(errno.EBADF, "it is closed")
+    if isinstance(stdin, io.TextIOWrapper):
+        # Once a caller has read part of it, it can only be read as it is.
+        with contextlib.suppress(io.UnsupportedOperation):
+            stdin.reconfigure(encoding="utf-8", errors="replace", newline=None)
     return stdin.readlines()
 
 
@@ -420,6 +433,12 @@ def main(argv: list[str] | None = None) -> int:
         and not os.environ.get("NO_COLOR")
     )
 
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        # A username can hold a character that the encoding of the
+        # locale has no byte for, such as the one that stands in for a
+        # byte that is not UTF-8. It is written as an escape, as on
+        # standard error.
+        sys.stdout.reconfigure(errors="backslashreplace")
     if args.json:
         print(render_json(result))
     else:

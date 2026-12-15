@@ -638,3 +638,97 @@ def test_stdin_that_cannot_be_read_is_an_error(
     monkeypatch.setattr(sys, "stdin", _FailingInput())
     assert main(["-"]) == 2
     assert capsys.readouterr().err == f"authlog-watch: error: cannot read standard input: {os.strerror(errno.EIO)}\n"
+
+
+# The sample log with Windows line endings, and two more lines, one with a
+# byte that is not UTF-8 and one with a username in UTF-8, which the
+# username spray from 203.0.113.44 shows.
+_CRLF_LOG = Path(SAMPLE_LOG).read_bytes().replace(b"\n", b"\r\n") + (
+    b"Jan 12 03:30:00 web sshd[4000]: Invalid user \xff from 203.0.113.9 port 4000\r\n"
+    b"Jan 12 03:30:01 web sshd[4001]: Invalid user m\xc3\xbcller from 203.0.113.44 port 4001\r\n"
+)
+
+
+def _report_of_crlf_log(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> str:
+    """Return the JSON report of ``_CRLF_LOG`` read as a file."""
+    log = tmp_path / "auth.log"
+    log.write_bytes(_CRLF_LOG)
+    assert main([str(log), "--json", "--year", "2026"]) == 1
+    report = capsys.readouterr().out
+    payload = json.loads(report)
+    assert (payload["lines_read"], payload["events_parsed"]) == (68, 49)
+    spray = [finding for finding in payload["findings"] if finding["rule"] == "username_spray"]
+    assert "müller" in spray[0]["evidence"]["usernames_sample"]
+    return report
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "latin-1"])
+def test_stdin_is_read_as_a_file_is(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path, encoding: str
+) -> None:
+    """A log on stdin gives the report it gives as a file, also with Windows
+    line endings and bytes that are not ASCII, whatever the locale. Python
+    reads stdin in the encoding of the locale, which stopped at a byte that
+    is not UTF-8 where that is UTF-8, and on POSIX it ends lines only at a
+    line feed, which matched 2 of the 47 events.
+    """
+    from_file = _report_of_crlf_log(capsys, tmp_path)
+    # Read as Python's own stdin is on POSIX, in the encoding of a locale.
+    stdin = io.TextIOWrapper(io.BytesIO(_CRLF_LOG), encoding=encoding, errors="strict", newline="\n")
+    monkeypatch.setattr(sys, "stdin", stdin)
+    assert main(["-", "--json", "--year", "2026"]) == 1
+    assert capsys.readouterr().out == from_file
+
+
+def test_stdin_of_a_run_is_read_as_a_file_is(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    """The same through the stdin Python sets up, here strict UTF-8, as in
+    a UTF-8 locale.
+    """
+    from_file = _report_of_crlf_log(capsys, tmp_path)
+    result = subprocess.run(
+        [sys.executable, "-m", "authlog_watch", "-", "--json", "--year", "2026"],
+        input=_CRLF_LOG,
+        capture_output=True,
+        cwd=ROOT,
+        env=_child_environment(PYTHONIOENCODING="utf-8:strict"),
+        timeout=120,
+        check=False,
+    )
+    assert (result.returncode, result.stderr) == (1, b"")
+    assert result.stdout.decode("utf-8").replace(os.linesep, "\n") == from_file
+
+
+def test_stdin_that_a_caller_began_to_read_is_read_as_it_is(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A program that calls main after reading part of stdin itself gets
+    the rest read as it is, as before, since how a stream is decoded can no
+    longer change once it has been read from.
+    """
+    stdin = io.TextIOWrapper(
+        io.BytesIO(b"first line\n" + Path(SAMPLE_LOG).read_bytes()), encoding="utf-8", newline="\n"
+    )
+    assert stdin.readline() == "first line\n"
+    monkeypatch.setattr(sys, "stdin", stdin)
+    assert main(["-", "--json", "--year", "2026"]) == 1
+    assert json.loads(capsys.readouterr().out)["events_parsed"] == 47
+
+
+def test_report_in_an_encoding_without_its_characters(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A username with a character that the encoding of the locale has no
+    byte for, here Latin-1 and a Cyrillic letter and the character that
+    stands in for a byte that is not UTF-8, is written as an escape. The
+    report stopped with a traceback.
+    """
+    log = tmp_path / "auth.log"
+    log.write_bytes(
+        Path(SAMPLE_LOG).read_bytes()
+        + b"Jan 12 03:30:01 web sshd[4001]: Invalid user \xd1\x88 from 203.0.113.44 port 4001\n"
+        + b"Jan 12 03:30:02 web sshd[4002]: Invalid user \xff from 203.0.113.44 port 4002\n"
+    )
+    raw = io.BytesIO()
+    monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="latin-1", errors="strict"))
+    assert main([str(log), "--no-color", "--year", "2026"]) == 1
+    sys.stdout.flush()
+    assert b"  HIGH      203.0.113.44    tried 16 distinct usernames\n" in raw.getvalue()
+    assert b", webmaster, \\u0448, \\ufffd\n" in raw.getvalue()
