@@ -12,7 +12,7 @@ import os
 import sys
 from collections import Counter
 from datetime import MAXYEAR, MINYEAR, datetime, timedelta
-from typing import Callable
+from typing import Callable, TextIO
 
 from authlog_watch import __version__
 from authlog_watch.detectors import DetectorConfig, run_detectors
@@ -297,6 +297,28 @@ def _read_log(path: str) -> list[str]:
     return stdin.readlines()
 
 
+def _discard(stream: TextIO) -> None:
+    """Send the rest of what is written to ``stream`` nowhere, once a
+    write to it has failed.
+
+    Python writes out what it still holds of standard output and standard
+    error as it exits, and would fail again, on a closed pipe or a full
+    disk, and then exit 120, so the stream is moved to the null device, as
+    the note on SIGPIPE in the documentation of the signal module shows. A
+    stream that has no file descriptor, as a program that calls main can
+    set, is left as it is.
+    """
+    try:
+        descriptor = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return
+    null = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(null, descriptor)
+    finally:
+        os.close(null)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the authlog-watch CLI and return a process exit code.
 
@@ -310,6 +332,12 @@ def main(argv: list[str] | None = None) -> int:
     too, for the failures before the login. When that read fails, the
     report warns that those failures do not count, and a scan with no
     findings exits 2.
+
+    When the reader of the report goes away before the end, as ``head``
+    does, the rest of the report is dropped, and the exit code still tells
+    what the scan found. When the report cannot be written for another
+    reason, such as a full disk, the error says so, and a scan with no
+    findings exits 2 as well.
     """
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -427,25 +455,44 @@ def main(argv: list[str] | None = None) -> int:
         before_range_unread=incomplete,
     )
 
+    # Python has no standard output when it starts with that closed, and
+    # then prints nothing, but the exit code still counts.
     use_color = (
         not args.no_color
+        and sys.stdout is not None
         and sys.stdout.isatty()
         and not os.environ.get("NO_COLOR")
     )
-
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        # A username can hold a character that the encoding of the
-        # locale has no byte for, such as the one that stands in for a
-        # byte that is not UTF-8. It is written as an escape, as on
-        # standard error.
-        sys.stdout.reconfigure(errors="backslashreplace")
-    if args.json:
-        print(render_json(result))
-    else:
-        print(render_text(result, use_color=use_color))
+    report = render_json(result) if args.json else render_text(result, use_color=use_color)
+    written = True
+    try:
+        if isinstance(sys.stdout, io.TextIOWrapper):
+            # A username can hold a character that the encoding of the
+            # locale has no byte for, such as the one that stands in for a
+            # byte that is not UTF-8. It is written as an escape, as on
+            # standard error. This writes out what a caller left first.
+            sys.stdout.reconfigure(errors="backslashreplace")
+        print(report)
+        # Write it all now, so that an error is noticed here rather than
+        # as Python exits.
+        if sys.stdout is not None:
+            sys.stdout.flush()
+    except BrokenPipeError:
+        # The reader went away, as head does once it has the lines it
+        # wants, which is no error.
+        _discard(sys.stdout)
+    except OSError as error:
+        _discard(sys.stdout)
+        written = False
+        try:
+            print(f"authlog-watch: error: cannot write the report: {error.strerror or error}", file=sys.stderr)
+        except OSError:
+            # Standard error can be on the same full disk.
+            _discard(sys.stderr)
 
     if findings:
         return 1
     # A scan that found nothing without the failures before the range
-    # cannot tell that nothing is there.
-    return 2 if incomplete else 0
+    # cannot tell that nothing is there, and one that could not write its
+    # report did not say so.
+    return 2 if incomplete or not written else 0

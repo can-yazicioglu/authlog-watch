@@ -6,6 +6,7 @@ import errno
 import io
 import json
 import os
+import select
 import subprocess
 import sys
 from datetime import datetime
@@ -732,3 +733,162 @@ def test_report_in_an_encoding_without_its_characters(monkeypatch: pytest.Monkey
     sys.stdout.flush()
     assert b"  HIGH      203.0.113.44    tried 16 distinct usernames\n" in raw.getvalue()
     assert b", webmaster, \\u0448, \\ufffd\n" in raw.getvalue()
+
+
+@posix_only
+@pytest.mark.parametrize("unbuffered", [False, True])
+def test_reader_that_stops_early_gets_no_traceback(tmp_path: Path, unbuffered: bool) -> None:
+    """head reads the first line of a long report and goes. The rest of the
+    report is dropped with no traceback, and the exit code still says what
+    the scan found.
+    """
+    lines = []
+    for number in range(2000):
+        address = f"198.51.{number // 250}.{number % 250 + 1}"
+        for guess, user in enumerate(("admin", "guest", "oracle", "test", "ubuntu")):
+            lines.append(
+                f"Jan 12 03:{guess:02d}:00 web sshd[{number * 10 + guess}]: Failed password for "
+                f"invalid user {user} from {address} port {40000 + guess} ssh2\n"
+            )
+    log = tmp_path / "auth.log"
+    log.write_text("".join(lines), encoding="utf-8")
+    with subprocess.Popen(
+        [sys.executable, "-m", "authlog_watch", "--no-color", "--year", "2026", str(log)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=ROOT,
+        env=_child_environment(unbuffered=unbuffered),
+    ) as process:
+        assert process.stdout is not None and process.stderr is not None
+        try:
+            # The first line waits for the scan, which takes well under a
+            # second.
+            assert select.select([process.stdout], [], [], 120)[0], "the report did not start"
+            first = process.stdout.readline()
+            process.stdout.close()
+            assert process.wait(timeout=120) == 1
+        finally:
+            if process.poll() is None:
+                process.kill()
+        errors = process.stderr.read()
+    assert first == b"authlog-watch  scanned 10,000 lines, parsed 10,000 events\n"
+    assert errors == b""
+
+
+@posix_only
+@pytest.mark.parametrize("unbuffered", [False, True])
+def test_reader_gone_before_a_short_report_gets_no_traceback(unbuffered: bool) -> None:
+    """A report short enough for Python to hold until it exits is written
+    out before then, so that a reader that has gone is noticed in time.
+    Python would complain as it exits, and exit 120. Unbuffered, print
+    itself fails.
+    """
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        result = subprocess.run(
+            [sys.executable, "-m", "authlog_watch", SAMPLE_LOG],
+            stdout=write_end,
+            stderr=subprocess.PIPE,
+            cwd=ROOT,
+            env=_child_environment(unbuffered=unbuffered),
+            timeout=120,
+            check=False,
+        )
+    finally:
+        os.close(write_end)
+    assert (result.returncode, result.stderr) == (1, b"")
+
+
+needs_dev_full = pytest.mark.skipif(not os.path.exists("/dev/full"), reason="needs /dev/full, which Linux has")
+
+
+@needs_dev_full
+@pytest.mark.parametrize("unbuffered", [False, True])
+@pytest.mark.parametrize(("log", "code"), [(SAMPLE_LOG, 1), (os.devnull, 2)], ids=["findings", "none"])
+def test_report_on_a_full_disk_is_an_error(unbuffered: bool, log: str, code: int) -> None:
+    """A report that cannot be written, here to a full disk, says so in one
+    line. A scan with findings still exits 1, and one without exits 2, as
+    it could not say what it found. Python wrote a traceback, or
+    complained as it exited, and exited 120.
+    """
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run(
+            [sys.executable, "-m", "authlog_watch", log],
+            stdout=full,
+            stderr=subprocess.PIPE,
+            cwd=ROOT,
+            env=_child_environment(unbuffered=unbuffered),
+            timeout=120,
+            check=False,
+        )
+    message = f"authlog-watch: error: cannot write the report: {os.strerror(errno.ENOSPC)}\n"
+    assert (result.returncode, result.stderr.decode()) == (code, message)
+
+
+@needs_dev_full
+@pytest.mark.parametrize("unbuffered", [False, True])
+@pytest.mark.parametrize(("log", "code"), [(SAMPLE_LOG, 1), (os.devnull, 2)], ids=["findings", "none"])
+def test_report_and_its_error_on_a_full_disk_keep_the_exit_code(unbuffered: bool, log: str, code: int) -> None:
+    """Where stderr is on the full disk as well, nothing can be said, and
+    the exit code still tells what the scan found, where Python would make
+    it 120 as it exits.
+    """
+    with open("/dev/full", "wb") as full:
+        result = subprocess.run(
+            [sys.executable, "-m", "authlog_watch", log],
+            stdout=full,
+            stderr=full,
+            cwd=ROOT,
+            env=_child_environment(unbuffered=unbuffered),
+            timeout=120,
+            check=False,
+        )
+    assert result.returncode == code
+
+
+class _FullDisk(io.TextIOBase):
+    """A standard output that a program calling main can set, on a disk
+    that is full.
+    """
+
+    def write(self, text: str) -> int:
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+
+def test_report_that_cannot_be_written_to_a_stream_is_an_error(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same for a stream without a file descriptor, which is left as
+    it is.
+    """
+    monkeypatch.setattr(sys, "stdout", _FullDisk())
+    assert main([SAMPLE_LOG]) == 1
+    assert capsys.readouterr().err == f"authlog-watch: error: cannot write the report: {os.strerror(errno.ENOSPC)}\n"
+
+
+@posix_only
+def test_closed_stdout_of_a_run_still_gives_the_exit_code() -> None:
+    """A shell that closes stdout gets the exit code of the scan, where
+    Python stopped with a traceback.
+    """
+    result = subprocess.run(
+        ["sh", "-c", 'exec "$0" -m authlog_watch "$1" >&-', sys.executable, SAMPLE_LOG],
+        stderr=subprocess.PIPE,
+        cwd=ROOT,
+        env=_child_environment(),
+        timeout=120,
+        check=False,
+    )
+    assert (result.returncode, result.stderr) == (1, b"")
+
+
+def test_closed_stdout_still_gives_the_exit_code(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Python has no stdout when it starts with that closed. Nothing is
+    printed, and the exit code still says what the scan found.
+    """
+    monkeypatch.setattr(sys, "stdout", None)
+    assert main([SAMPLE_LOG]) == 1
+    assert capsys.readouterr().err == ""
