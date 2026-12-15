@@ -114,6 +114,8 @@ authlog-watch  scanned 66 lines, parsed 47 events
 | `--no-color` | off | Disable ANSI colour, also respects the `NO_COLOR` environment variable |
 | `--version` | | Print the version and exit |
 
+`--window-seconds` takes a whole number from 1 to 86399999999999, the longest window Python can hold, and `--year` from 1 to 9999. Any other number is a usage error, which exits 2 before the log is read.
+
 ## Time ranges
 
 `--since` and `--until` limit the events the rules judge to a stretch of time. `--since` keeps the events at or after its time and `--until` the events before its time, so ranges that meet, such as `--since yesterday --until today` and `--since today`, never share an event. Leave one out and the range runs to that end of the log. Both take one of these forms:
@@ -162,9 +164,9 @@ In JSON output, the evidence of such a finding adds `failures_before_range`, whi
 | --- | --- |
 | `0` | No findings at or above `--min-severity` |
 | `1` | At least one finding at or above `--min-severity` |
-| `2` | Usage error, missing file, permission denied, or a journal that `journalctl` cannot read or does not find |
+| `2` | Usage error, such as a `--window-seconds` or `--year` out of range, a log that cannot be read (missing, a folder, no read permission), a journal that `journalctl` cannot read or does not find, a report that cannot be written, or an error the tool did not expect |
 
-Exit code 1 for a real finding makes the tool usable directly from cron, a nonzero exit is what triggers cron's own mail-on-failure behaviour, and code 2 is kept distinct so a broken cron job (wrong path, no read permission, no access to the journal) does not get silently confused with an actual detection. A scan with `--journal` that reads the range but not the day before it still exits 1 for the findings it has, see [Reading the systemd journal](#reading-the-systemd-journal).
+Exit code 1 for a real finding makes the tool usable directly from cron, a nonzero exit is what triggers cron's own mail-on-failure behaviour, and code 2 is kept distinct so a broken cron job (wrong path, no read permission, no access to the journal) does not get silently confused with an actual detection. An error the tool did not expect, which is a bug, writes its traceback and exits 2 as well, where Python would exit 1. When the reader of the report stops early, as `head` does, the rest of the report is dropped quietly, and the exit code still says what the scan found. When the report cannot be written for another reason, such as a full disk, the error says so, and a scan with findings still exits 1. A scan with `--journal` that reads the range but not the day before it still exits 1 for the findings it has, see [Reading the systemd journal](#reading-the-systemd-journal).
 
 ## Log formats supported
 
@@ -177,6 +179,8 @@ Failed attempts are counted from `Failed password` and `Failed keyboard-interact
 On Ubuntu, rsyslog runs with `$RepeatedMsgReduction on`. A line that the same process logs again word for word, with no other line between, is then written once and followed by `message repeated N times: [ <message>]` for the copies. Several guesses in one connection often look like that, and such a line counts as N of its message. All N are dated at that line, which carries the time of the last copy, so they can look closer together than they were. A count above 9999, far more than one connection makes, leaves the line unparsed.
 
 Source addresses can be IPv4 or IPv6. Each one is validated and reported in canonical form, so IPv6 addresses are compressed and lowercased and different spellings of the same address group as one source. An IPv4-mapped address such as `::ffff:203.0.113.5` is reported as `203.0.113.5`. A line whose address is not valid, whose port is above 65535 or whose process id has more than ten digits counts as unparsed.
+
+A log is read as UTF-8, from a file or from stdin alike, whatever the locale. A byte that is not UTF-8 is replaced rather than stopping the scan, and Windows line endings and lone carriage returns end a line as a line feed does. The text report writes a character that the encoding of the locale has no byte for as an escape, such as `\u0448`.
 
 Three kinds of line are recognised in the same file:
 
