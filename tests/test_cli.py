@@ -467,3 +467,83 @@ def test_unreadable_range_is_a_usage_error(
         main(["/nonexistent/path/auth.log", *args])
     assert exc_info.value.code == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--window-seconds", "0"], "argument --window-seconds: must be from 1 to 86399999999999, not 0"),
+        (["--window-seconds", "-60"], "argument --window-seconds: must be from 1 to 86399999999999, not -60"),
+        (
+            ["--window-seconds", "86400000000000"],
+            "argument --window-seconds: must be from 1 to 86399999999999, not 86400000000000",
+        ),
+        (["--year", "0"], "argument --year: must be from 1 to 9999, not 0"),
+        (["--year", "10000"], "argument --year: must be from 1 to 9999, not 10000"),
+        (["--year", "2147483648"], "argument --year: must be from 1 to 9999, not 2147483648"),
+        (["--window-seconds", "1m"], "argument --window-seconds: invalid int value: '1m'"),
+    ],
+)
+def test_option_out_of_range_is_a_usage_error(
+    capsys: pytest.CaptureFixture[str], args: list[str], message: str
+) -> None:
+    """A window or a year out of range exits 2 without a report. A window
+    of no seconds failed on the first burst and a negative one on the
+    first failure, one too long for Python failed at once, and a year
+    that no date has read no line and reported nothing found, or failed
+    past the 32 bits of a C int.
+    """
+    with pytest.raises(SystemExit) as exc_info:
+        main([SAMPLE_LOG, *args])
+    assert exc_info.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert message in captured.err
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--window-seconds", "1"],
+        ["--year", "1"],
+        ["--year", "9999"],
+    ],
+)
+def test_option_at_the_end_of_its_range_scans(capsys: pytest.CaptureFixture[str], args: list[str]) -> None:
+    """The ends of the range of a window or a year give a scan."""
+    exit_code = main([SAMPLE_LOG, "--json", *args])
+    assert exit_code == 1
+    assert json.loads(capsys.readouterr().out)["events_parsed"] == 47
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--volume-threshold", "0"],
+        ["--window-threshold", "-1"],
+        ["--spray-threshold", "0"],
+        ["--success-after-failures", "-1"],
+    ],
+)
+def test_thresholds_take_any_number_as_before(capsys: pytest.CaptureFixture[str], args: list[str]) -> None:
+    """A threshold of 0 or less flags what a threshold of 1, or 0 for
+    logins, would flag, so it still gives a scan.
+    """
+    exit_code = main([SAMPLE_LOG, "--json", *args])
+    assert exit_code == 1
+    assert json.loads(capsys.readouterr().out)["events_parsed"] == 47
+
+
+def test_longest_window_finds_bursts(capsys: pytest.CaptureFixture[str]) -> None:
+    """The longest window a timedelta holds judges each address as one
+    burst.
+    """
+    exit_code, payload = _scan_json(capsys, "--window-seconds", "86399999999999")
+    assert exit_code == 1
+    bursts = [finding for finding in payload["findings"] if finding["rule"] == "burst"]
+    assert [(burst["source_ip"], burst["evidence"]["peak_count"]) for burst in bursts] == [
+        ("192.0.2.77", 11),
+        ("198.51.100.23", 6),
+        ("203.0.113.44", 25),
+    ]
+    assert {burst["evidence"]["window_seconds"] for burst in bursts} == {86399999999999}

@@ -8,7 +8,8 @@ import operator
 import os
 import sys
 from collections import Counter
-from datetime import datetime
+from datetime import MAXYEAR, MINYEAR, datetime, timedelta
+from typing import Callable
 
 from authlog_watch import __version__
 from authlog_watch.detectors import DetectorConfig, run_detectors
@@ -34,6 +35,34 @@ _now = datetime.now
 _BLOCK_EVENTS = 10_000
 
 _timestamp = operator.attrgetter("timestamp")
+
+# The longest burst window, in seconds, that a timedelta can hold, a little
+# under a thousand million days.
+_LONGEST_WINDOW = timedelta.max // timedelta(seconds=1)
+
+
+def _whole_number(lowest: int, highest: int) -> Callable[[str], int]:
+    """Return an ``argparse`` type that reads a whole number from ``lowest``
+    to ``highest``.
+
+    Out of range, a window broke the scan, at the first burst for no
+    seconds, at the first failure for fewer, and at once for one longer
+    than a timedelta holds, and a year that no date has read no syslog line
+    and reported nothing found, so such a value is a usage error. The
+    thresholds take any number, as they always have.
+    """
+
+    def read(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            # What argparse says for type=int.
+            raise argparse.ArgumentTypeError(f"invalid int value: {text!r}") from None
+        if not lowest <= value <= highest:
+            raise argparse.ArgumentTypeError(f"must be from {lowest} to {highest}, not {text}")
+        return value
+
+    return read
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -84,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--window-seconds",
-        type=int,
+        type=_whole_number(1, _LONGEST_WINDOW),
         default=_DEFAULTS.window_seconds,
         help=f"Length of the burst detection window, in seconds. Default: {_DEFAULTS.window_seconds}",
     )
@@ -111,12 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--year",
-        type=int,
+        type=_whole_number(MINYEAR, MAXYEAR),
         default=None,
         help=(
-            "Year to assume for syslog timestamps that omit it. Default: the "
-            "current year, moved back for a log it would date more than two days "
-            "into the future"
+            f"Year to assume for syslog timestamps that omit it, from {MINYEAR} to "
+            f"{MAXYEAR}. Default: the current year, moved back for a log it would "
+            "date more than two days into the future"
         ),
     )
     parser.add_argument(
@@ -246,8 +275,9 @@ def main(argv: list[str] | None = None) -> int:
     one does, 2 for usage errors, a missing file, a permission error, or a
     journal that journalctl cannot read. A ``--since`` or ``--until`` value
     that cannot be read, or a ``--since`` later than ``--until``, is a usage
-    error, and so is a path given with ``--journal``. With ``--journal``,
-    a login inside the range has journalctl read the day before the range
+    error, and so are a path given with ``--journal`` and a
+    ``--window-seconds`` or ``--year`` out of range. With ``--journal``, a
+    login inside the range has journalctl read the day before the range
     too, for the failures before the login. When that read fails, the
     report warns that those failures do not count, and a scan with no
     findings exits 2.
