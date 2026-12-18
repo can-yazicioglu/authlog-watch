@@ -48,6 +48,17 @@ def _evidence_line(finding: Finding) -> str | None:
         if "failures_before_range" in evidence:
             line += f"  before_range={evidence['failures_before_range']}"
         return line
+    if finding.rule == "success_after_distributed_failures":
+        line = f"method={evidence['method']}  succeeded={evidence['succeeded_at']}"
+        # A threshold of 0 through the Python API flags a login that no
+        # address failed before.
+        sample = evidence["sources_sample"]
+        if sample:
+            line += f"  failed_from={', '.join(sample)}"
+            extra = evidence["distinct_sources"] - len(sample)
+            if extra > 0:
+                line += f" (+{extra} more)"
+        return line
     if finding.rule == "username_spray":
         sample = evidence["usernames_sample"]
         extra = evidence["distinct_usernames"] - len(sample)

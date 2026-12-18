@@ -279,6 +279,142 @@ def test_text_report_names_keyboard_interactive_method(capsys: pytest.CaptureFix
     assert "            method=keyboard-interactive/pam  succeeded=2026-11-30T09:06:35  prior_failures=5\n" in captured.out
 
 
+# A real OpenSSH 9.6 server logged these lines through rsyslog, with the
+# loopback addresses that the clients bound to replaced by documentation and
+# private addresses, one of them IPv6, and the host named web01. Twelve addresses guess two passwords each for alwtest, among
+# them a key login to alwtest from 192.168.1.30 and a guess at an account
+# that does not exist. Then 203.0.113.40, which never failed, logs in by
+# keyboard-interactive. Three more addresses guess once each, and
+# 192.168.1.60 logs in by password.
+DISTRIBUTED_LOG = str(Path(__file__).parent / "data" / "openssh_distributed_auth.log")
+
+DISTRIBUTED_TEXT_REPORT = """\
+authlog-watch  scanned 89 lines, parsed 47 events
+
+  CRITICAL  203.0.113.40    successful login as alwtest after 24 failed attempts from 12 addresses
+            method=keyboard-interactive/pam  succeeded=2026-12-18T17:50:11  failed_from=192.0.2.13, 192.0.2.160, 192.0.2.200, 198.51.100.12, 198.51.100.19, 198.51.100.150, 198.51.100.220, 203.0.113.9, 203.0.113.11, 203.0.113.140 (+2 more)
+
+1 finding  (1 critical)
+"""
+
+
+def test_main_flags_a_login_after_failures_from_many_addresses(capsys: pytest.CaptureFixture[str]) -> None:
+    """No address guessed often enough for the rules that judge each one
+    alone, but the login after guesses from twelve of them is critical.
+    The key login among the guesses does not end their run, the guess at
+    another account does not count, and the login after three more
+    addresses guessed is not reported.
+    """
+    exit_code = main([DISTRIBUTED_LOG, "--json", "--year", "2026"])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert (payload["lines_read"], payload["events_parsed"]) == (89, 47)
+    [finding] = payload["findings"]
+    assert (finding["rule"], finding["severity"], finding["source_ip"]) == (
+        "success_after_distributed_failures",
+        "Critical",
+        "203.0.113.40",
+    )
+    assert finding["evidence"] == {
+        "account": "alwtest",
+        "prior_failures": 24,
+        "succeeded_at": "2026-12-18T17:50:11",
+        "method": "keyboard-interactive/pam",
+        "distinct_sources": 12,
+        "sources_sample": [
+            "192.0.2.13",
+            "192.0.2.160",
+            "192.0.2.200",
+            "198.51.100.12",
+            "198.51.100.19",
+            "198.51.100.150",
+            "198.51.100.220",
+            "203.0.113.9",
+            "203.0.113.11",
+            "203.0.113.140",
+        ],
+    }
+    assert (finding["first_seen"], finding["last_seen"]) == ("2026-12-18T17:48:51", "2026-12-18T17:50:11")
+
+
+def test_distributed_text_report(capsys: pytest.CaptureFixture[str]) -> None:
+    """The text report names the addresses that failed, ten of them, and
+    how many more there were.
+    """
+    exit_code = main([DISTRIBUTED_LOG, "--no-color", "--year", "2026"])
+    assert exit_code == 1
+    assert capsys.readouterr().out == DISTRIBUTED_TEXT_REPORT
+
+
+@pytest.mark.parametrize(
+    ("sources", "logins"),
+    [
+        ("13", []),
+        ("12", [("203.0.113.40", 12)]),
+        ("3", [("192.168.1.60", 3), ("203.0.113.40", 12)]),
+    ],
+)
+def test_distributed_threshold_sets_the_number_of_addresses(
+    capsys: pytest.CaptureFixture[str], sources: str, logins: list[tuple[str, int]]
+) -> None:
+    """--distributed-threshold is the least number of addresses that must
+    have failed on the account. The first login ends the run, so the
+    second counts only the three addresses that guessed after it.
+    """
+    exit_code = main([DISTRIBUTED_LOG, "--json", "--year", "2026", "--distributed-threshold", sources])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == (1 if logins else 0)
+    assert [
+        (finding["source_ip"], finding["evidence"]["distinct_sources"]) for finding in payload["findings"]
+    ] == logins
+    if sources == "3":
+        second = payload["findings"][0]
+        assert second["summary"] == "successful login as alwtest after 3 failed attempts from 3 addresses"
+        assert (second["first_seen"], second["last_seen"]) == ("2026-12-18T17:50:12", "2026-12-18T17:50:19")
+
+
+@pytest.mark.parametrize("option", ["--su", "--succ", "--success", "--success-after", "--success-after-f"])
+def test_abbreviations_of_success_after_failures_still_work(
+    capsys: pytest.CaptureFixture[str], option: str
+) -> None:
+    """argparse reads an abbreviation that only one option starts with as
+    that option, so a new option must not make an old abbreviation
+    ambiguous. These all mean --success-after-failures, here 0, which
+    flags each of the three logins, and --dist means
+    --distributed-threshold.
+    """
+    exit_code = main([DISTRIBUTED_LOG, "--json", "--year", "2026", option, "0", "--dist", "13"])
+    payload = json.loads(capsys.readouterr().out)
+    assert exit_code == 1
+    assert [(finding["rule"], finding["source_ip"]) for finding in payload["findings"]] == [
+        ("success_after_failures", "192.168.1.30"),
+        ("success_after_failures", "192.168.1.60"),
+        ("success_after_failures", "203.0.113.40"),
+    ]
+
+
+def test_distributed_rule_counts_only_failures_inside_the_range(capsys: pytest.CaptureFixture[str]) -> None:
+    """With --since, only the six addresses that guessed inside the range
+    count towards the login.
+    """
+    since = ["--since", "2026-12-18T17:49:31"]
+    exit_code = main([DISTRIBUTED_LOG, "--json", "--year", "2026", *since])
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == []
+    exit_code = main([DISTRIBUTED_LOG, "--json", "--year", "2026", *since, "--distributed-threshold", "6"])
+    assert exit_code == 1
+    [finding] = json.loads(capsys.readouterr().out)["findings"]
+    assert finding["evidence"]["sources_sample"] == [
+        "192.0.2.200",
+        "198.51.100.19",
+        "198.51.100.220",
+        "203.0.113.9",
+        "203.0.113.210",
+        "2001:db8:5::17",
+    ]
+    assert finding["first_seen"] == "2026-12-18T17:49:34"
+
+
 def _scan_json(capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, dict]:
     exit_code = main([SAMPLE_LOG, "--json", "--year", "2026", *args])
     return exit_code, json.loads(capsys.readouterr().out)
@@ -490,16 +626,20 @@ def test_unreadable_range_is_a_usage_error(
         (["--year", "10000"], "argument --year: must be from 1 to 9999, not 10000"),
         (["--year", "2147483648"], "argument --year: must be from 1 to 9999, not 2147483648"),
         (["--window-seconds", "1m"], "argument --window-seconds: invalid int value: '1m'"),
+        (["--distributed-threshold", "0"], "argument --distributed-threshold: must be at least 1, not 0"),
+        (["--distributed-threshold", "-10"], "argument --distributed-threshold: must be at least 1, not -10"),
+        (["--distributed-threshold", "ten"], "argument --distributed-threshold: invalid int value: 'ten'"),
     ],
 )
 def test_option_out_of_range_is_a_usage_error(
     capsys: pytest.CaptureFixture[str], args: list[str], message: str
 ) -> None:
-    """A window or a year out of range exits 2 without a report. A window
-    of no seconds failed on the first burst and a negative one on the
-    first failure, one too long for Python failed at once, and a year
-    that no date has read no line and reported nothing found, or failed
-    past the 32 bits of a C int.
+    """A window, a year or a number of addresses out of range exits 2
+    without a report. A window of no seconds failed on the first burst and
+    a negative one on the first failure, one too long for Python failed at
+    once, a year that no date has read no line and reported nothing found,
+    or failed past the 32 bits of a C int, and fewer than one address
+    would flag every password login.
     """
     with pytest.raises(SystemExit) as exc_info:
         main([SAMPLE_LOG, *args])
@@ -515,10 +655,14 @@ def test_option_out_of_range_is_a_usage_error(
         ["--window-seconds", "1"],
         ["--year", "1"],
         ["--year", "9999"],
+        ["--distributed-threshold", "1"],
+        ["--distributed-threshold", "1000000000000"],
     ],
 )
 def test_option_at_the_end_of_its_range_scans(capsys: pytest.CaptureFixture[str], args: list[str]) -> None:
-    """The ends of the range of a window or a year give a scan."""
+    """The ends of the range of a window, a year or a number of addresses
+    give a scan.
+    """
     exit_code = main([SAMPLE_LOG, "--json", *args])
     assert exit_code == 1
     assert json.loads(capsys.readouterr().out)["events_parsed"] == 47

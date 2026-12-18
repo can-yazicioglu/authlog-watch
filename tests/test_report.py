@@ -191,3 +191,60 @@ def test_json_counts_entries_other_users_wrote_only_when_there_are_any() -> None
     assert list(payload) == [*whole, "entries_untrusted", "untrusted_writers"]
     assert payload["entries_untrusted"] == 15
     assert payload["untrusted_writers"] == [{"uid": 33, "entries": 1}, {"uid": 65534, "entries": 14}]
+
+
+def _distributed_finding(sources: list[str], distinct: int) -> Finding:
+    return Finding(
+        rule="success_after_distributed_failures",
+        severity=Severity.CRITICAL,
+        source_ip="203.0.113.40",
+        summary=f"successful login as deploy after {distinct * 2} failed attempts from {distinct} addresses",
+        evidence={
+            "account": "deploy",
+            "prior_failures": distinct * 2,
+            "succeeded_at": "2026-01-12T03:20:00",
+            "method": "keyboard-interactive/pam",
+            "distinct_sources": distinct,
+            "sources_sample": sources,
+        },
+        first_seen=_SEEN,
+        last_seen=datetime(2026, 1, 12, 3, 20),
+    )
+
+
+def test_distributed_login_names_the_addresses_that_failed() -> None:
+    """A login after failures from many addresses shows its method and time
+    and the addresses that failed on the account, with how many more there
+    were than the evidence names.
+    """
+    sample = [f"192.0.2.{host}" for host in range(1, 11)]
+    result = ScanResult(findings=[_distributed_finding(sample, 12)], events_parsed=40, lines_read=90)
+    assert render_text(result, use_color=False).splitlines()[2:5] == [
+        "  CRITICAL  203.0.113.40    successful login as deploy after 24 failed attempts from 12 addresses",
+        "            method=keyboard-interactive/pam  succeeded=2026-01-12T03:20:00  failed_from="
+        + ", ".join(sample)
+        + " (+2 more)",
+        "",
+    ]
+    result.findings = [_distributed_finding(sample[:3], 3)]
+    assert render_text(result, use_color=False).splitlines()[3] == (
+        "            method=keyboard-interactive/pam  succeeded=2026-01-12T03:20:00  "
+        "failed_from=192.0.2.1, 192.0.2.2, 192.0.2.3"
+    )
+    # A threshold of 0, which only the Python API takes, flags a login that
+    # no address failed before.
+    result.findings = [_distributed_finding([], 0)]
+    assert render_text(result, use_color=False).splitlines()[3] == (
+        "            method=keyboard-interactive/pam  succeeded=2026-01-12T03:20:00"
+    )
+
+
+def test_json_keeps_the_evidence_of_a_distributed_login() -> None:
+    """JSON output gives the evidence of the rule as it is, with the
+    addresses as a list.
+    """
+    finding = _distributed_finding(["192.0.2.1", "192.0.2.2"], 2)
+    [payload] = json.loads(render_json(ScanResult(findings=[finding])))["findings"]
+    assert payload["rule"] == "success_after_distributed_failures"
+    assert payload["severity"] == "Critical"
+    assert payload["evidence"] == finding.evidence

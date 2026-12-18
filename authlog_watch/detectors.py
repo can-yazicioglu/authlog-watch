@@ -1,15 +1,16 @@
 """Brute force detection rules that turn parsed events into findings.
 
 Each detector is a pure function of ``(events, config)``, and one that also
-takes an ``earlier`` parameter, as the login rule does, is given the events
-before the range too. None of them touch the network or mutate shared
-state, so they can be run in any order and tested in isolation from the
-parser.
+takes an ``earlier`` parameter, as the rule for logins after failures from
+one address does, is given the events before the range too. None of them
+touch the network or mutate shared state, so they can be run in any order
+and tested in isolation from the parser.
 """
 
 from __future__ import annotations
 
 import inspect
+import ipaddress
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -27,6 +28,7 @@ class DetectorConfig:
     window_threshold: int = 5
     spray_threshold: int = 5
     success_after_failures: int = 3
+    distributed_threshold: int = 10
 
 
 def _failures_by_ip(events: list[LogEvent]) -> dict[str, list[LogEvent]]:
@@ -277,11 +279,132 @@ def detect_success_after_failures(
     return findings
 
 
+# The methods that a guessed password gets through, without the submethod,
+# such as "pam" in "keyboard-interactive/pam".
+_PASSWORD_METHODS = frozenset({"password", "keyboard-interactive"})
+
+# How many of the addresses that failed on an account the evidence of a
+# login to it names.
+_SOURCES_SAMPLE_SIZE = 10
+
+
+def _by_password(event: LogEvent) -> bool:
+    """Return whether an event is a login by password or keyboard-interactive,
+    which is how a password typed into a PAM prompt is logged.
+    """
+    if not event.is_success:
+        return False
+    method = event.method or _METHOD_BY_EVENT_TYPE.get(event.event_type, "")
+    return method.split("/", 1)[0] in _PASSWORD_METHODS
+
+
+def _address_order(address: str) -> tuple[int, int, str]:
+    """Sort key for source addresses: IPv4 before IPv6, each in numeric
+    order, so that 192.0.2.9 comes before 192.0.2.10, and anything that is
+    not an address after them, in text order.
+    """
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return (7, 0, address)
+    return (parsed.version, int(parsed), address)
+
+
+def _count(number: int, singular: str, plural: str) -> str:
+    """Return a number with its noun, such as "1 address" or "12 addresses"."""
+    return f"{number} {singular if number == 1 else plural}"
+
+
+def detect_success_after_distributed_failures(
+    events: list[LogEvent], config: DetectorConfig
+) -> list[Finding]:
+    """Flag a password login to an account after failed attempts on that
+    account from at least ``distributed_threshold`` source addresses.
+
+    A botnet that spreads its guesses over many addresses can keep each of
+    them below the thresholds of the rules above, which judge every address
+    on its own, so this rule counts the failed attempts on each account,
+    from every address. An account is told apart by its host as well as
+    its name, so that in a log from several servers the failures on one
+    server do not count towards a login to another. Only a login by
+    password or keyboard-interactive, the methods a guessed password gets
+    through, is judged. Such a login ends the run of failures on its
+    account, whether it is flagged or not. A login by any other method,
+    such as a key, does not, since it tells nothing about the password
+    being guessed. The address that logs in is one of the sources when it
+    failed on the account as well. The finding is reported for the address
+    that logged in, and first seen at the first failed attempt of the run.
+
+    Unlike :func:`detect_success_after_failures`, this rule has no
+    ``earlier`` parameter, so in a scan with a ``--since`` time only the
+    failures inside the range count.
+    """
+    # Only an account that logs in by password can be reported, so the
+    # events of the others, such as the many names that a spray tries, are
+    # not collected.
+    accounts = {(event.host, event.username) for event in events if _by_password(event)}
+    by_account: dict[tuple[str | None, str], list[LogEvent]] = defaultdict(list)
+    for event in events:
+        if (event.host, event.username) in accounts:
+            by_account[(event.host, event.username)].append(event)
+
+    findings: list[Finding] = []
+    for (_, account), account_events in by_account.items():
+        # The sort is stable, so events with the same timestamp keep the
+        # order of the log.
+        account_events.sort(key=lambda event: event.timestamp)
+        sources: set[str] = set()
+        attempts = 0
+        run_start: datetime | None = None
+        for event in account_events:
+            if event.failed_attempts:
+                if run_start is None:
+                    run_start = event.timestamp
+                attempts += event.failed_attempts
+                sources.add(event.source_ip)
+                continue
+            # A line that repeats an attempt counted on another line, and a
+            # login by a method that no guess gets through, leave the run as
+            # it is.
+            if not _by_password(event):
+                continue
+            if len(sources) >= config.distributed_threshold:
+                ordered = sorted(sources, key=_address_order)
+                findings.append(
+                    Finding(
+                        rule="success_after_distributed_failures",
+                        severity=Severity.CRITICAL,
+                        source_ip=event.source_ip,
+                        summary=(
+                            f"successful login as {account} after "
+                            f"{_count(attempts, 'failed attempt', 'failed attempts')} from "
+                            f"{_count(len(sources), 'address', 'addresses')}"
+                        ),
+                        evidence={
+                            "account": account,
+                            "prior_failures": attempts,
+                            "succeeded_at": event.timestamp.isoformat(),
+                            "method": event.method
+                            or _METHOD_BY_EVENT_TYPE.get(event.event_type, "unknown"),
+                            "distinct_sources": len(sources),
+                            "sources_sample": ordered[:_SOURCES_SAMPLE_SIZE],
+                        },
+                        first_seen=event.timestamp if run_start is None else run_start,
+                        last_seen=event.timestamp,
+                    )
+                )
+            sources = set()
+            attempts = 0
+            run_start = None
+    return findings
+
+
 ALL_DETECTORS: list[Callable[[list[LogEvent], DetectorConfig], list[Finding]]] = [
     detect_high_volume,
     detect_burst,
     detect_username_spray,
     detect_success_after_failures,
+    detect_success_after_distributed_failures,
 ]
 
 

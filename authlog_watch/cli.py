@@ -45,15 +45,17 @@ _timestamp = operator.attrgetter("timestamp")
 _LONGEST_WINDOW = timedelta.max // timedelta(seconds=1)
 
 
-def _whole_number(lowest: int, highest: int) -> Callable[[str], int]:
+def _whole_number(lowest: int, highest: int | None = None) -> Callable[[str], int]:
     """Return an ``argparse`` type that reads a whole number from ``lowest``
-    to ``highest``.
+    to ``highest``, or of at least ``lowest`` when ``highest`` is ``None``.
 
     Out of range, a window broke the scan, at the first burst for no
     seconds, at the first failure for fewer, and at once for one longer
     than a timedelta holds, and a year that no date has read no syslog line
-    and reported nothing found, so such a value is a usage error. The
-    thresholds take any number, as they always have.
+    and reported nothing found, so such a value is a usage error. So is a
+    number of addresses below 1 for ``--distributed-threshold``, which would
+    flag every password login. The older thresholds take any number, as
+    they always have.
     """
 
     def read(text: str) -> int:
@@ -62,7 +64,9 @@ def _whole_number(lowest: int, highest: int) -> Callable[[str], int]:
         except ValueError:
             # What argparse says for type=int.
             raise argparse.ArgumentTypeError(f"invalid int value: {text!r}") from None
-        if not lowest <= value <= highest:
+        if highest is None and value < lowest:
+            raise argparse.ArgumentTypeError(f"must be at least {lowest}, not {text}")
+        if highest is not None and not lowest <= value <= highest:
             raise argparse.ArgumentTypeError(f"must be from {lowest} to {highest}, not {text}")
         return value
 
@@ -140,6 +144,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "Failures preceding a success, from the same IP, to flag it as "
             f"critical. Default: {_DEFAULTS.success_after_failures}"
+        ),
+    )
+    # A name that starts with --su would make abbreviations such as --succ,
+    # which argparse reads as --success-after-failures, ambiguous.
+    parser.add_argument(
+        "--distributed-threshold",
+        type=_whole_number(1),
+        default=_DEFAULTS.distributed_threshold,
+        help=(
+            "Distinct IPs with failures on one account since its last password "
+            "login, to flag a password login to it as critical. At least 1. "
+            f"Default: {_DEFAULTS.distributed_threshold}"
         ),
     )
     parser.add_argument(
@@ -327,8 +343,9 @@ def main(argv: list[str] | None = None) -> int:
     one does, 2 for usage errors, a log that cannot be read, or a journal
     that journalctl cannot read. A ``--since`` or ``--until`` value that
     cannot be read, or a ``--since`` later than ``--until``, is a usage
-    error, and so are a path given with ``--journal`` and a
-    ``--window-seconds`` or ``--year`` out of range. With ``--journal``, a
+    error, and so are a path given with ``--journal``, a
+    ``--window-seconds`` or ``--year`` out of range and a
+    ``--distributed-threshold`` below 1. With ``--journal``, a
     login inside the range has journalctl read the day before the range
     too, for the failures before the login. When that read fails, the
     report warns that those failures do not count, and a scan with no
@@ -460,6 +477,7 @@ def _scan(argv: list[str] | None) -> int:
         window_threshold=args.window_threshold,
         spray_threshold=args.spray_threshold,
         success_after_failures=args.success_after_failures,
+        distributed_threshold=args.distributed_threshold,
     )
     findings = run_detectors(judged, config, earlier)
 

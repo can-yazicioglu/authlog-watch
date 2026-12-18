@@ -18,6 +18,7 @@ from authlog_watch.detectors import (
     DetectorConfig,
     detect_burst,
     detect_high_volume,
+    detect_success_after_distributed_failures,
     detect_success_after_failures,
     detect_username_spray,
     run_detectors,
@@ -502,7 +503,353 @@ def test_burst_drops_a_line_for_several_attempts_as_a_whole() -> None:
     assert findings[0].evidence["window_start"] == BASE_TIME.isoformat()
 
 
+# --- detect_success_after_distributed_failures --------------------------------
+
+
+def spread_failures(
+    count: int, username: str = "deploy", start: float = 0, first_host: int = 1
+) -> list[LogEvent]:
+    """One failed password on ``username`` from each of ``count`` addresses,
+    192.0.2.<first_host> onwards, ten seconds apart from ``start``.
+    """
+    return [
+        failure(start + i * 10, username=username, source_ip=f"192.0.2.{first_host + i}")
+        for i in range(count)
+    ]
+
+
+def test_distributed_login_fires_at_threshold() -> None:
+    """A password login after failures on its account from
+    distributed_threshold addresses is critical. It is reported for the
+    address that logged in, which never failed itself, and first seen at
+    the first failure on the account.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    events = [*spread_failures(10), success(200, username="deploy", source_ip="203.0.113.5")]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert finding.rule == "success_after_distributed_failures"
+    assert finding.severity is Severity.CRITICAL
+    assert finding.source_ip == "203.0.113.5"
+    assert finding.summary == "successful login as deploy after 10 failed attempts from 10 addresses"
+    assert finding.evidence == {
+        "account": "deploy",
+        "prior_failures": 10,
+        "succeeded_at": "2026-01-12T03:03:20",
+        "method": "password",
+        "distinct_sources": 10,
+        "sources_sample": [f"192.0.2.{host}" for host in range(1, 11)],
+    }
+    assert (finding.first_seen, finding.last_seen) == (BASE_TIME, BASE_TIME + timedelta(seconds=200))
+
+
+def test_distributed_login_does_not_fire_one_below_threshold() -> None:
+    """Failures from one address fewer than the threshold are not enough,
+    however many attempts each of them made.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    events = [
+        *spread_failures(9),
+        *spread_failures(9, start=100),
+        *spread_failures(9, start=200),
+        success(300, username="deploy", source_ip="203.0.113.5"),
+    ]
+    assert detect_success_after_distributed_failures(events, config) == []
+
+
+def test_distributed_rule_counts_each_account_alone() -> None:
+    """Failures on other accounts, such as the names of a spray or an
+    account that does not exist, do not count towards a login.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    events = [
+        *spread_failures(5, username="deploy"),
+        *spread_failures(5, username="admin", first_host=6),
+        make_event(150, EventType.INVALID_USER, username="deploy1", source_ip="192.0.2.99"),
+        success(200, username="deploy", source_ip="203.0.113.5"),
+    ]
+    assert detect_success_after_distributed_failures(events, config) == []
+
+
+def test_address_that_logs_in_counts_when_it_failed_too() -> None:
+    """The address that logs in is one of the sources when it failed on
+    the account before, as a bot that guesses right on a later try does.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    events = [
+        *spread_failures(9),
+        failure(150, username="deploy", source_ip="203.0.113.5"),
+        success(200, username="deploy", source_ip="203.0.113.5"),
+    ]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert finding.source_ip == "203.0.113.5"
+    assert finding.evidence["distinct_sources"] == 10
+    assert "203.0.113.5" in finding.evidence["sources_sample"]
+
+
+@pytest.mark.parametrize(
+    ("event_type", "method", "reported"),
+    [
+        (EventType.ACCEPTED_PASSWORD, "password", "password"),
+        (EventType.ACCEPTED_PASSWORD, None, "password"),
+        (EventType.ACCEPTED_KEYBOARD_INTERACTIVE, "keyboard-interactive/pam", "keyboard-interactive/pam"),
+        (EventType.ACCEPTED_KEYBOARD_INTERACTIVE, "keyboard-interactive/bsdauth", "keyboard-interactive/bsdauth"),
+        (EventType.ACCEPTED_KEYBOARD_INTERACTIVE, None, "keyboard-interactive"),
+    ],
+)
+def test_distributed_rule_judges_password_logins(
+    event_type: EventType, method: str | None, reported: str
+) -> None:
+    """A login by password or by keyboard-interactive, with any submethod,
+    is judged, and the finding names the method as it was logged.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    login = make_event(200, event_type, username="deploy", source_ip="203.0.113.5", method=method)
+    [finding] = detect_success_after_distributed_failures([*spread_failures(10), login], config)
+    assert finding.evidence["method"] == reported
+
+
+@pytest.mark.parametrize(
+    ("event_type", "method"),
+    [
+        (EventType.ACCEPTED_PUBLICKEY, "publickey"),
+        (EventType.ACCEPTED_PUBLICKEY, None),
+        (EventType.ACCEPTED_OTHER, "hostbased"),
+        (EventType.ACCEPTED_OTHER, "gssapi-with-mic"),
+        (EventType.ACCEPTED_OTHER, "none"),
+        (EventType.ACCEPTED_OTHER, None),
+    ],
+)
+def test_other_logins_are_not_judged_and_keep_the_run(event_type: EventType, method: str | None) -> None:
+    """A login by a key or another method that no guessed password gets
+    through is not reported, and does not end the run either, so the
+    password login after it counts every failure on the account.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    other = make_event(150, event_type, username="deploy", source_ip="192.168.1.30", method=method)
+    assert detect_success_after_distributed_failures([*spread_failures(10), other], config) == []
+    events = [
+        *spread_failures(6),
+        other,
+        *spread_failures(4, start=160, first_host=7),
+        success(300, username="deploy", source_ip="203.0.113.5"),
+    ]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert (finding.evidence["distinct_sources"], finding.first_seen) == (10, BASE_TIME)
+
+
+def test_password_login_ends_the_run_of_its_account() -> None:
+    """A password login ends the run of failures on its account, whether
+    it is flagged or not, so the failures before it do not count again.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    flagged = [
+        *spread_failures(10),
+        success(200, username="deploy", source_ip="203.0.113.5"),
+        *spread_failures(3, start=300, first_host=50),
+        success(400, username="deploy", source_ip="203.0.113.6"),
+    ]
+    findings = detect_success_after_distributed_failures(flagged, config)
+    assert [finding.source_ip for finding in findings] == ["203.0.113.5"]
+    # With a lower threshold the second login is flagged too, for the
+    # failures since the first login alone.
+    first, second = detect_success_after_distributed_failures(flagged, DetectorConfig(distributed_threshold=3))
+    assert (first.evidence["prior_failures"], first.first_seen) == (10, BASE_TIME)
+    assert (second.evidence["prior_failures"], second.first_seen) == (3, BASE_TIME + timedelta(seconds=300))
+    assert second.summary == "successful login as deploy after 3 failed attempts from 3 addresses"
+    not_flagged = [
+        *spread_failures(5),
+        success(100, username="deploy", source_ip="198.51.100.7"),
+        *spread_failures(5, start=200, first_host=6),
+        success(300, username="deploy", source_ip="203.0.113.5"),
+    ]
+    assert detect_success_after_distributed_failures(not_flagged, config) == []
+
+
+def test_each_account_keeps_its_own_run() -> None:
+    """A login to one account leaves the run of another as it is."""
+    config = DetectorConfig(distributed_threshold=10)
+    events = [
+        *spread_failures(10, username="deploy"),
+        success(150, username="ops", source_ip="192.168.1.30"),
+        success(200, username="deploy", source_ip="203.0.113.5"),
+    ]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert finding.evidence["account"] == "deploy"
+
+
+def test_distributed_rule_counts_attempts_once_and_lines_for_several() -> None:
+    """A line that repeats an attempt another line counts adds no attempt
+    and no address, and a "message repeated N times" line counts N
+    attempts from one address.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    closed = make_event(95, EventType.CONNECTION_CLOSED_PREAUTH, username="deploy", source_ip="192.0.2.77")
+    events = [
+        *spread_failures(9),
+        dataclasses.replace(closed, repeats_attempt=True),
+        success(200, username="deploy", source_ip="203.0.113.5"),
+    ]
+    assert detect_success_after_distributed_failures(events, config) == []
+    events = [
+        *spread_failures(9),
+        dataclasses.replace(failure(95, username="deploy", source_ip="192.0.2.77"), times=4),
+        success(200, username="deploy", source_ip="203.0.113.5"),
+    ]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert (finding.evidence["prior_failures"], finding.evidence["distinct_sources"]) == (13, 10)
+
+
+def test_distributed_rule_counts_only_failures_before_the_login() -> None:
+    """Failures after the login, also in the same second after it in the
+    order of the log, do not count towards it, and events are judged in
+    time order whatever order they come in.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    login = success(200, username="deploy", source_ip="203.0.113.5")
+    events = [*spread_failures(9), login, failure(200, username="deploy", source_ip="192.0.2.77")]
+    assert detect_success_after_distributed_failures(events, config) == []
+    late_first = [failure(250, username="deploy", source_ip="192.0.2.77"), *spread_failures(9), login]
+    assert detect_success_after_distributed_failures(late_first, config) == []
+    [finding] = detect_success_after_distributed_failures(list(reversed(spread_failures(10))) + [login], config)
+    assert finding.first_seen == BASE_TIME
+
+
+def test_sources_sample_is_capped_and_in_address_order() -> None:
+    """The evidence names ten of the addresses, IPv4 before IPv6 and each
+    in numeric order, so 192.0.2.9 comes before 192.0.2.10, and counts
+    them all.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    addresses = ["2001:db8::1", "192.0.2.10", "198.51.100.1", "192.0.2.9"] + [
+        f"203.0.113.{host}" for host in range(100, 108)
+    ]
+    events = [failure(i, username="deploy", source_ip=address) for i, address in enumerate(addresses)]
+    events.append(success(200, username="deploy", source_ip="203.0.113.5"))
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert finding.evidence["distinct_sources"] == 12
+    assert finding.evidence["sources_sample"] == [
+        "192.0.2.9",
+        "192.0.2.10",
+        "198.51.100.1",
+        *(f"203.0.113.{host}" for host in range(100, 107)),
+    ]
+    assert finding.summary == "successful login as deploy after 12 failed attempts from 12 addresses"
+
+
+def test_distributed_summary_counts_one_in_the_singular() -> None:
+    """With a threshold of 1, one failure from one address reads as such."""
+    config = DetectorConfig(distributed_threshold=1)
+    events = [failure(0, username="deploy", source_ip="192.0.2.1"), success(10, username="deploy")]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert finding.summary == "successful login as deploy after 1 failed attempt from 1 address"
+
+
+def test_distributed_rule_empty_events() -> None:
+    """No events means no findings."""
+    assert detect_success_after_distributed_failures([], DetectorConfig()) == []
+
+
+def test_distributed_rule_default_is_ten_addresses() -> None:
+    """The default threshold is ten addresses."""
+    assert DetectorConfig().distributed_threshold == 10
+    events = [*spread_failures(10), success(200, username="deploy", source_ip="203.0.113.5")]
+    assert len(detect_success_after_distributed_failures(events, DetectorConfig())) == 1
+    assert detect_success_after_distributed_failures(events[1:], DetectorConfig()) == []
+
+
+def on_host(host: str, events: Iterable[LogEvent]) -> list[LogEvent]:
+    """The events as logged by ``host``."""
+    return [dataclasses.replace(event, host=host) for event in events]
+
+
+def test_accounts_of_different_hosts_are_judged_apart() -> None:
+    """In a log from several servers, the failures on an account of one
+    server do not count towards a login to the account of the same name on
+    another, and a login on one does not end the run on another.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    login_b = success(200, username="deploy", source_ip="203.0.113.5")
+    events = [*on_host("web01", spread_failures(10)), *on_host("web02", [login_b])]
+    assert detect_success_after_distributed_failures(events, config) == []
+    events = [
+        *on_host("web01", spread_failures(9)),
+        *on_host("web02", [success(100, username="deploy", source_ip="192.168.1.30")]),
+        *on_host("web01", spread_failures(5, start=150, first_host=20)),
+        *on_host("web01", [login_b]),
+    ]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert (finding.evidence["distinct_sources"], finding.first_seen) == (14, BASE_TIME)
+
+
+def test_sources_of_each_family_are_in_numeric_order() -> None:
+    """IPv6 addresses come in numeric order too, after the IPv4 ones, and
+    a source that is not an address, which only an event built by hand can
+    have, comes last.
+    """
+    config = DetectorConfig(distributed_threshold=5)
+    addresses = ["not-an-address", "2001:db8::10", "2001:db8::9", "fe80::1%eth1", "fe80::1%eth0", "192.0.2.1"]
+    events = [failure(i, username="deploy", source_ip=address) for i, address in enumerate(addresses)]
+    events.append(success(200, username="deploy", source_ip="203.0.113.5"))
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert finding.evidence["sources_sample"] == [
+        "192.0.2.1",
+        "2001:db8::9",
+        "2001:db8::10",
+        "fe80::1%eth0",
+        "fe80::1%eth1",
+        "not-an-address",
+    ]
+
+
+def test_with_no_threshold_every_password_login_is_reported() -> None:
+    """With a threshold of 0, which only the Python API takes, a password
+    login that no address failed before is reported, first seen at the
+    login, and a key login still is not.
+    """
+    config = DetectorConfig(distributed_threshold=0)
+    events = [
+        success(10, username="deploy", source_ip="203.0.113.5"),
+        success(20, username="deploy", source_ip="192.168.1.30", event_type=EventType.ACCEPTED_PUBLICKEY),
+    ]
+    [finding] = detect_success_after_distributed_failures(events, config)
+    assert finding.summary == "successful login as deploy after 0 failed attempts from 0 addresses"
+    assert (finding.first_seen, finding.last_seen) == (BASE_TIME + timedelta(seconds=10),) * 2
+    assert (finding.evidence["distinct_sources"], finding.evidence["sources_sample"]) == (0, [])
+
+
 # --- run_detectors ------------------------------------------------------------
+
+
+def test_run_detectors_reports_both_login_rules_for_one_login() -> None:
+    """A login after failures from its own address and from many others is
+    reported by both login rules, the one for its address first.
+    """
+    config = DetectorConfig(success_after_failures=3, distributed_threshold=10)
+    events = [
+        *spread_failures(9),
+        *(failure(100 + i, username="deploy", source_ip="203.0.113.5") for i in range(3)),
+        success(200, username="deploy", source_ip="203.0.113.5"),
+    ]
+    findings = run_detectors(events, config)
+    assert [(finding.rule, finding.source_ip) for finding in findings] == [
+        ("success_after_failures", "203.0.113.5"),
+        ("success_after_distributed_failures", "203.0.113.5"),
+    ]
+    assert findings[1].evidence["prior_failures"] == 12
+
+
+def test_distributed_rule_does_not_read_earlier_events() -> None:
+    """run_detectors does not give the earlier events to the rule for
+    logins after failures from many addresses, so in a scan with a --since
+    time only the failures inside the range count towards it.
+    """
+    config = DetectorConfig(distributed_threshold=10)
+    earlier = spread_failures(10)
+    login = success(200, username="deploy", source_ip="203.0.113.5")
+    assert run_detectors([login], config, earlier) == []
+    assert [finding.rule for finding in run_detectors([*earlier, login], config)] == [
+        "success_after_distributed_failures"
+    ]
 
 
 def test_run_detectors_sorts_by_severity_then_ip() -> None:
