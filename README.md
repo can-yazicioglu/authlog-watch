@@ -94,6 +94,30 @@ authlog-watch  scanned 66 lines, parsed 47 events
 | `burst` | An IP has at least `--window-threshold` failures inside any `--window-seconds` window | Medium |
 | `username_spray` | An IP has tried at least `--spray-threshold` distinct usernames | High |
 | `success_after_failures` | A success follows at least `--success-after-failures` failures from the same IP | Critical |
+| `success_after_distributed_failures` | A password login to an account follows failures on that account from at least `--distributed-threshold` distinct IPs since its last password login | Critical |
+
+### Logins after failures from many addresses
+
+A botnet can spread its guesses over many addresses and keep each of them below the thresholds of the rules that judge every address on its own. `success_after_distributed_failures` counts the failed attempts on each account instead, from every address. It flags a login by password or keyboard-interactive, the methods that a guessed password gets through, when failures on its account came from at least `--distributed-threshold` addresses, 10 by default, since the account last logged in by one of those methods. Such a login ends the run of failures on its account, whether it is flagged or not. A login with a key, or by any other method, does not end it, since it tells nothing about the password being guessed. An account is told apart by its host as well as its name, so in a log from several servers, failures on one server do not count towards a login to another. The finding is reported for the address that logged in, which counts among the sources when it failed on the account too, and is first seen at the first failure of the run.
+
+In this log from a real OpenSSH server, twelve addresses guess two passwords each for `alwtest`, too few for any rule that judges one address. An address that never failed then logs in:
+
+```bash
+authlog-watch tests/data/openssh_distributed_auth.log --year 2026
+```
+
+```
+authlog-watch  scanned 89 lines, parsed 47 events
+
+  CRITICAL  203.0.113.40    successful login as alwtest after 24 failed attempts from 12 addresses
+            method=keyboard-interactive/pam  succeeded=2026-12-18T17:50:11  failed_from=192.0.2.13, 192.0.2.160, 192.0.2.200, 198.51.100.12, 198.51.100.19, 198.51.100.150, 198.51.100.220, 203.0.113.9, 203.0.113.11, 203.0.113.140 (+2 more)
+
+1 finding  (1 critical)
+```
+
+The report names up to ten of the addresses, IPv4 before IPv6 and each in numeric order, and counts the rest. The key login to `alwtest` among the guesses did not end their run, and the password login after three more addresses guessed is not reported, since the first login ended the run. In JSON output, the evidence has the keys of a `success_after_failures` finding, `account`, `prior_failures`, `succeeded_at` and `method`, and adds `distinct_sources` and `sources_sample`, a list of up to ten of the addresses. A login after guesses from its own address and from others can be reported by both login rules.
+
+The address in such a finding logged in, but need not have failed itself, so the finding alone is no reason to block it. On a server that bots try all day, an account whose owner logs in by password can reach the threshold between two of the owner's logins. The finding then names the owner's own address, and a higher `--distributed-threshold` raises the bar.
 
 ## Options
 
@@ -108,13 +132,14 @@ authlog-watch  scanned 66 lines, parsed 47 events
 | `--window-threshold` | `5` | Failures inside the window to count as a burst |
 | `--spray-threshold` | `5` | Distinct usernames from one IP to count as spraying |
 | `--success-after-failures` | `3` | Failures before a success to flag it as critical |
+| `--distributed-threshold` | `10` | Distinct IPs with failures on one account since its last password login, to flag a password login to it as critical |
 | `--since` | start of the log | Judge only events at or after this time, though the failures before it count towards a login after it, see [Time ranges](#time-ranges) |
 | `--until` | end of the log | Judge only events before this time |
 | `--year` | current year or earlier | Year to assume for syslog timestamps that omit one, see [Log formats supported](#log-formats-supported) |
 | `--no-color` | off | Disable ANSI colour, also respects the `NO_COLOR` environment variable |
 | `--version` | | Print the version and exit |
 
-`--window-seconds` takes a whole number from 1 to 86399999999999, the longest window Python can hold, and `--year` from 1 to 9999. Any other number is a usage error, which exits 2 before the log is read.
+`--window-seconds` takes a whole number from 1 to 86399999999999, the longest window Python can hold, `--year` one from 1 to 9999, and `--distributed-threshold` one of at least 1. Any other number is a usage error, which exits 2 before the log is read.
 
 ## Time ranges
 
@@ -139,7 +164,7 @@ In JSON output, a scan with a range adds three keys: `since` and `until`, each a
 
 ### Failures before the range
 
-A login inside the range is judged with the failed attempts from its address before the range as well, back to the last login from that address, as in a scan of the whole log. So an attack that starts in one run of the hourly cron job under [Usage](#usage) and logs in during the next is reported in full by the run whose range holds the login. A login before the range ends the run of failures before it and is left to the run whose range holds it, so runs whose ranges meet report each login once. The other rules judge only the events inside the range. A log file is read whole, so its failures count however long before the range they were, while `--journal` reads back only to the same time on the day before, see [Reading the systemd journal](#reading-the-systemd-journal).
+A login inside the range is judged with the failed attempts from its address before the range as well, back to the last login from that address, as in a scan of the whole log. So an attack that starts in one run of the hourly cron job under [Usage](#usage) and logs in during the next is reported in full by the run whose range holds the login. A login before the range ends the run of failures before it and is left to the run whose range holds it, so runs whose ranges meet report each login once. The other rules judge only the events inside the range, and so does the rule for logins after failures from many addresses. A log file is read whole, so its failures count however long before the range they were, while `--journal` reads back only to the same time on the day before, see [Reading the systemd journal](#reading-the-systemd-journal).
 
 Such a finding says how many of its failures came before the range. In the sample log, 198.51.100.23 guesses the password of `deploy` six times from 03:20:00 and logs in at 03:22:30, so a scan from 03:21 counts three of the guesses from before it:
 
@@ -156,7 +181,7 @@ authlog-watch  scanned 66 lines, parsed 47 events, 15 since 2026-01-12T03:21:00
 1 finding  (1 critical)
 ```
 
-In JSON output, the evidence of such a finding adds `failures_before_range`, which appears only when some of the failures came before the range. The `first_seen` of a login finding is the time of the first failure that counts towards it, here `"2026-01-12T03:20:00"`, so it can lie before the range, or the time of the login where no failure counts, as with `--success-after-failures 0`.
+In JSON output, the evidence of such a finding adds `failures_before_range`, which appears only when some of the failures came before the range. The `first_seen` of a `success_after_failures` finding is the time of the first failure that counts towards it, here `"2026-01-12T03:20:00"`, so it can lie before the range, or the time of the login where no failure counts, as with `--success-after-failures 0`.
 
 ## Exit codes
 
@@ -164,7 +189,7 @@ In JSON output, the evidence of such a finding adds `failures_before_range`, whi
 | --- | --- |
 | `0` | No findings at or above `--min-severity` |
 | `1` | At least one finding at or above `--min-severity` |
-| `2` | Usage error, such as a `--window-seconds` or `--year` out of range, a log that cannot be read (missing, a folder, no read permission), a journal that `journalctl` cannot read or does not find, a report that cannot be written, or an error the tool did not expect |
+| `2` | Usage error, such as a `--window-seconds`, `--year` or `--distributed-threshold` out of range, a log that cannot be read (missing, a folder, no read permission), a journal that `journalctl` cannot read or does not find, a report that cannot be written, or an error the tool did not expect |
 
 Exit code 1 for a real finding makes the tool usable directly from cron, a nonzero exit is what triggers cron's own mail-on-failure behaviour, and code 2 is kept distinct so a broken cron job (wrong path, no read permission, no access to the journal) does not get silently confused with an actual detection. An error the tool did not expect, which is a bug, writes its traceback and exits 2 as well, where Python would exit 1. When the reader of the report stops early, as `head` does, the rest of the report is dropped quietly, and the exit code still says what the scan found. When the report cannot be written for another reason, such as a full disk, the error says so, and a scan with findings still exits 1. A scan with `--journal` that reads the range but not the day before it still exits 1 for the findings it has, see [Reading the systemd journal](#reading-the-systemd-journal).
 
@@ -172,7 +197,7 @@ Exit code 1 for a real finding makes the tool usable directly from cron, a nonze
 
 Only lines emitted by the OpenSSH server are read, everything else (`sudo`, `cron`, `systemd-logind`, and so on) is skipped. The server can log as `sshd` or as `sshd-session` and `sshd-auth`, the processes that OpenSSH 9.8 and 10.0 split it into. On OpenSSH 9.8 and later, authentication messages come from `sshd-session`.
 
-Logins are recognised for every OpenSSH authentication method: password, public key, keyboard-interactive, host-based, GSSAPI, and `none`, which OpenSSH logs for an account with an empty password when `PermitEmptyPasswords` and `PasswordAuthentication` are both on. Keyboard-interactive is how a password typed into a PAM prompt is logged, as `keyboard-interactive/pam`. When a server allows it, the OpenSSH client uses it before plain password authentication. A `success_after_failures` finding names the method exactly as it was logged.
+Logins are recognised for every OpenSSH authentication method: password, public key, keyboard-interactive, host-based, GSSAPI, and `none`, which OpenSSH logs for an account with an empty password when `PermitEmptyPasswords` and `PasswordAuthentication` are both on. Keyboard-interactive is how a password typed into a PAM prompt is logged, as `keyboard-interactive/pam`. When a server allows it, the OpenSSH client uses it before plain password authentication. A `success_after_failures` or `success_after_distributed_failures` finding names the method exactly as it was logged.
 
 Failed attempts are counted from `Failed password` and `Failed keyboard-interactive` lines, `Invalid user` lines, and connections closed by a user who was still authenticating. Each guess counts once, although sshd can log it on more than one of these lines. For an account that does not exist, `Invalid user` comes before the failed attempt, and a client that disconnects while still authenticating adds a closed connection line after its attempts. Lines that share the host, the process id, the source address and port, and the username, and lie at most ten minutes apart, come from one connection. sshd gives a connection two minutes to log in by default, so a longer gap means the process id was used again. Where a connection logged a failed attempt, its `Invalid user` and closed connection lines are not counted again. A connection that logged none, such as a try with a key at an account that does not exist, counts as one attempt. Failed public key lines are not counted, because a client offers its keys one at a time, and at `LogLevel VERBOSE` an ordinary login with several keys loaded logs a failure for each key that does not fit. A failed `none` attempt is not counted either. sshd logs it after trying an empty password for the `none` request that clients such as OpenSSH send before any other method, so it is not a guess.
 
@@ -258,7 +283,7 @@ pytest
 
 There are zero runtime dependencies, on purpose. This is a tool meant to be dropped onto a server that is already having a bad day, so it should not need a package install, a virtual environment, or network access to run, a copy of the standard library is enough. For the same reason the journal is read through `journalctl`, which every systemd machine has, rather than through a binding to systemd's library.
 
-Detection is deliberately kept separate from parsing. The parser's only job is turning lines into `LogEvent`s and telling which lines of one connection repeat a guess, it knows nothing about thresholds or severities. Each detection rule is a plain function of a list of events and a config object, so a new rule can be added without touching the parser at all. A rule that also has a parameter named `earlier`, as the rule for logins after failures has, is given what came before a `--since` time as well, for the failures before a login inside the range. From a log file that is every event before the range. With `--journal` it is only what the login rule needs, one event for each address that logs in inside the range and failed since its last login before the range, which counts those failed attempts.
+Detection is deliberately kept separate from parsing. The parser's only job is turning lines into `LogEvent`s and telling which lines of one connection repeat a guess, it knows nothing about thresholds or severities. Each detection rule is a plain function of a list of events and a config object, so a new rule can be added without touching the parser at all. A rule that also has a parameter named `earlier`, as the rule for logins after failures from one address has, is given what came before a `--since` time as well, for the failures before a login inside the range. From a log file that is every event before the range. With `--journal` it is only what that rule needs, one event for each address that logs in inside the range and failed since its last login before the range, which counts those failed attempts.
 
 ## Limitations
 
@@ -267,17 +292,19 @@ Detection is deliberately kept separate from parsing. The parser's only job is t
 - Lines are joined into connections by the process id that sshd logs with them. In a log that leaves the process id out, each line counts on its own, so the `Invalid user` and closed connection lines of a connection add to its guesses.
 - Of the lines that stand for repeated messages, only the `message repeated N times` lines of rsyslog are read. Others, such as `last message repeated N times` from BSD syslogd, do not name the program they repeat, so the guesses they stand for are not counted.
 - A login ends the run of failures that `success_after_failures` counts for its source address, whichever account logs in. Where several people share one address, such as behind NAT, a login by one of them between guesses restarts the count, so a later login by the attacker can go unreported.
-- Each source IP is judged on its own, there is no correlation across many IPs cooperating in the same attack.
+- Apart from the rule for logins after failures from many addresses, each source IP is judged on its own. Failures from many addresses that do not lead to a password login are not reported, such as a spray of usernames that a botnet spreads over its addresses.
+- With `AuthenticationMethods` asking for a key and then a password or a one-time code, OpenSSH logs the last step as the login, such as `Accepted keyboard-interactive/pam`, after a `Partial publickey` line that is not read. The rule for logins after failures from many addresses then judges it as a password login, although it needed the key as well.
 - IPv6 sources are judged per address, not per /64 or other prefix, so an attacker who rotates through addresses in one network can stay below the per-IP thresholds.
 - The tool has no state between runs, so scanning the same log twice reports the same findings twice, nothing is remembered. Runs that each judge their own stretch of time with `--since` and `--until` avoid that.
-- Only the login rule looks before a `--since` and `--until` range, for the run of failures before a login inside it. The other rules count only the events inside the range, so a burst, a high volume of failures or a spray of usernames that runs across the start of the range is judged in two parts, one in each run, and can stay below the threshold in both. A wider range sees the whole attack, at the cost of judging some events twice. `--journal` reads only a day before the range, so failures earlier than that do not count towards a login inside it. A log file is read whole, but the failures in a file that log rotation has moved away, such as `auth.log.1`, are not read.
+- Only the rule for logins after failures from one address looks before a `--since` and `--until` range, for the run of failures before a login inside it. The other rules count only the events inside the range, so a burst, a high volume of failures, a spray of usernames or failures on an account from many addresses that runs across the start of the range is judged in two parts, one in each run, and can stay below the threshold in both. A wider range sees the whole attack, at the cost of judging some events twice. `--journal` reads only a day before the range, so failures earlier than that do not count towards a login inside it. A log file is read whole, but the failures in a file that log rotation has moved away, such as `auth.log.1`, are not read.
 - This is a detection aid, not an intrusion prevention system, it does not block, throttle, or otherwise act on anything it finds.
 - Timestamps are compared as naive local times. RFC 3339 offsets are validated and then discarded, since detection only needs relative ordering within a single host's log. A log containing entries from multiple timezones would be ordered incorrectly. Journal entries carry a moment in UTC and are read in the local time of the machine running the scan.
 - Lines of text, from a log file or from the text output of journalctl, count as the OpenSSH server's by the program name they carry, since they do not say which user wrote them. Any local user can log under that name, with `logger -t sshd` for example, so a forged line can add failures or logins to the report, or end a run of failures with a login that never happened. Journal entries that `--journal` reads, or that journalctl saved as JSON with `_UID`, are checked for the user that wrote them, see [Entries that other users wrote](#entries-that-other-users-wrote).
 
 ## Roadmap
 
-- [ ] Correlate failures across many source IPs to catch distributed attacks
+- [x] Flag a password login after failures on its account from many source IPs
+- [ ] Report failures from many source IPs that do not lead to a login, such as a spray of usernames spread over a botnet
 - [ ] GeoIP enrichment for source addresses
 - [x] `--since` and `--until` flags to limit the scan to a time range
 - [x] Count the failures before a `--since` time towards a login inside the range
